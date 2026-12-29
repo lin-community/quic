@@ -1,0 +1,133 @@
+//! Micro-benchmarks (`@Bench`) for `quic` core hot paths:
+//! 1. `BenchQuicVarintEncodeDecode`: RFC 9000 §16 varint codec
+//! 2. `BenchQuic1RttProtectUnprotect1KB`: RFC 9001 AES-128-GCM AEAD + AES-ECB Header Protection
+//! 3. `BenchQuicFrameEncodeDecode`: STREAM + ACK frame pack/unpack
+//! 4. `BenchQpackEncodeDecodeHeaders`: RFC 9204 QPACK static + dynamic header compression
+//! 5. `BenchH3FrameEncodeDecode`: RFC 9114 HTTP/3 HEADERS + DATA framing
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+pub fun BenchQuicVarintEncodeDecode(b: ^testing.Bench) {
+	let buf = List[U8].WithCapacity(32)
+	b.Iter { =>
+		buf.Clear()
+		_ = AppendVarint(buf, 63u64)
+		_ = AppendVarint(buf, 16_383u64)
+		_ = AppendVarint(buf, 1_073_741_823u64)
+		_ = AppendVarint(buf, 4_000_000_000u64)
+		var sum: U64 = 0u64
+		var off: I64 = 0
+		for off < buf.Len() {
+			if let .Ok(d) = DecodeVarint(buf.AsSlice(), off) {
+				sum += d.value
+				off = d.nextOffset
+			} else {
+				break
+			}
+		}
+		b.Keep(sum as I64)
+	}
+}
+
+@Bench
+pub fun BenchQuic1RttProtectUnprotect1KB(b: ^testing.Bench) {
+	let dcid: Array[U8, 8] = [0x83u8, 0x94u8, 0xC8u8, 0xF0u8, 0x3Eu8, 0x51u8, 0x57u8, 0x08u8]
+	let kp = match DeriveInitialKeyPair(dcid.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => panic "key derive failed"
+	}
+	let keys = kp.clientKeys
+	let pt = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		pt.Push((i * 13 & 0xFF) as U8)
+		i += 1
+	}
+	let ptSl = pt.AsSlice()
+	let pnBox = box 100u64
+	b.SetBytes(1024)
+	b.Iter { =>
+		*pnBox = *pnBox + 1u64
+		let pn = *pnBox
+		let pkt = match BuildProtectedPacket(.OneRtt, dcid.AsSlice(), [], [], pn, (pn - 1u64) as I64, false, keys, ptSl, 0) {
+			.Ok(p) => p
+			.Err(_) => panic "protect failed"
+		}
+		let unp = match UnprotectPacket(pkt.AsSlice(), 8, (pn - 1u64) as I64, keys) {
+			.Ok(u) => u
+			.Err(_) => panic "unprotect failed"
+		}
+		b.Keep(unp.payload.Len())
+	}
+}
+
+@Bench
+pub fun BenchQuicFrameEncodeDecode(b: ^testing.Bench) {
+	let chunk = List[U8].WithCapacity(512)
+	var i: I64 = 0
+	for i < 512 {
+		chunk.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let buf = List[U8].WithCapacity(600)
+	b.SetBytes(512)
+	b.Iter { =>
+		buf.Clear()
+		_ = EncodeFrame(buf, .Ack(100u64, 5u64, [AckRange{ smallest: 90u64; largest: 100u64 }]))
+		_ = EncodeFrame(buf, .Stream(4u64, 1024u64, false, chunk))
+		let frames = match DecodeFrames(buf.AsSlice()) {
+			.Ok(f) => f.Len()
+			.Err(_) => 0
+		}
+		b.Keep(frames)
+	}
+}
+
+@Bench
+pub fun BenchQpackEncodeDecodeHeaders(b: ^testing.Bench) {
+	var dynTab = QpackDynamicTable.New(1024)
+	_ = dynTab.Insert("x-service", "lin-edge")
+	let hdrs: List[QpackHeader] = [
+		QpackHeader{ name: ":method"; value: "GET" },
+		QpackHeader{ name: ":scheme"; value: "https" },
+		QpackHeader{ name: ":path"; value: "/api/v1/items" },
+		QpackHeader{ name: ":authority"; value: "edge.example.com" },
+		QpackHeader{ name: "accept-encoding"; value: "gzip, deflate, br" },
+		QpackHeader{ name: "x-service"; value: "lin-edge" },
+	]
+	b.Iter { =>
+		let enc = match QpackEncodeHeaders(hdrs, dynTab) {
+			.Ok(v) => v
+			.Err(_) => return
+		}
+		let dec = match QpackDecodeHeaders(enc.AsSlice(), dynTab) {
+			.Ok(h) => h.Len()
+			.Err(_) => 0
+		}
+		b.Keep(dec)
+	}
+}
+
+@Bench
+pub fun BenchH3FrameEncodeDecode(b: ^testing.Bench) {
+	let body = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		body.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let buf = List[U8].WithCapacity(1060)
+	b.SetBytes(1024)
+	b.Iter { =>
+		buf.Clear()
+		_ = EncodeH3Frame(buf, .Data(body))
+		let n = match DecodeH3Frame(buf.AsSlice(), 0) {
+			.Ok(r) => r.1
+			.Err(_) => 0
+		}
+		b.Keep(n)
+	}
+}

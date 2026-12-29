@@ -1,0 +1,526 @@
+//! RFC 9114 HTTP/3 Framing, Control Stream (`SETTINGS`/`GOAWAY`), and Sans-IO `H3Connection`.
+
+/// RFC 9114 §6.2 HTTP/3 Unidirectional Stream Types.
+pub const H3_STREAM_CONTROL: U64 = 0x00u64
+pub const H3_STREAM_PUSH: U64 = 0x01u64
+pub const H3_STREAM_QPACK_ENCODER: U64 = 0x02u64
+pub const H3_STREAM_QPACK_DECODER: U64 = 0x03u64
+
+/// RFC 9114 §7.2 HTTP/3 Frame Types.
+pub const H3_FRAME_DATA: U64 = 0x00u64
+pub const H3_FRAME_HEADERS: U64 = 0x01u64
+pub const H3_FRAME_CANCEL_PUSH: U64 = 0x03u64
+pub const H3_FRAME_SETTINGS: U64 = 0x04u64
+pub const H3_FRAME_PUSH_PROMISE: U64 = 0x05u64
+pub const H3_FRAME_GOAWAY: U64 = 0x07u64
+pub const H3_FRAME_MAX_PUSH_ID: U64 = 0x0Du64
+
+/// RFC 9114 §7.2.4 / RFC 9204 §5 HTTP/3 Setting Identifiers.
+pub const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: U64 = 0x01u64
+pub const H3_SETTING_MAX_FIELD_SECTION_SIZE: U64 = 0x06u64
+pub const H3_SETTING_QPACK_BLOCKED_STREAMS: U64 = 0x07u64
+
+/// Parsed HTTP/3 SETTINGS values.
+pub struct H3Settings {
+	pub qpackMaxTableCapacity: U64 = 4096u64
+	pub maxFieldSectionSize: U64 = 65536u64
+	pub qpackBlockedStreams: U64 = 16u64
+}
+
+def H3Settings {
+	pub fun Default() -> H3Settings {
+		H3Settings{}
+	}
+}
+
+/// Decoded HTTP/3 frame (RFC 9114 §7.2).
+pub enum H3Frame {
+	Data(List[U8])
+	Headers(List[U8])
+	CancelPush(U64)
+	Settings(H3Settings)
+	PushPromise(U64, List[U8])
+	GoAway(U64)
+	MaxPushId(U64)
+}
+
+/// Encodes a single RFC 9114 HTTP/3 frame into `dst`.
+pub fun EncodeH3Frame(dst: List[U8], frame: H3Frame) -> Unit ! QuicError {
+	match frame {
+		.Data(payload) => {
+			try AppendVarint(dst, H3_FRAME_DATA)
+			try AppendVarint(dst, payload.Len() as U64)
+			dst.AppendSlice(payload.AsSlice())
+		}
+		.Headers(encodedFields) => {
+			try AppendVarint(dst, H3_FRAME_HEADERS)
+			try AppendVarint(dst, encodedFields.Len() as U64)
+			dst.AppendSlice(encodedFields.AsSlice())
+		}
+		.CancelPush(pushId) => {
+			let body: List[U8] = []
+			try AppendVarint(body, pushId)
+			try AppendVarint(dst, H3_FRAME_CANCEL_PUSH)
+			try AppendVarint(dst, body.Len() as U64)
+			dst.AppendSlice(body.AsSlice())
+		}
+		.Settings(s) => {
+			let body: List[U8] = []
+			try AppendVarint(body, H3_SETTING_QPACK_MAX_TABLE_CAPACITY)
+			try AppendVarint(body, s.qpackMaxTableCapacity)
+			try AppendVarint(body, H3_SETTING_MAX_FIELD_SECTION_SIZE)
+			try AppendVarint(body, s.maxFieldSectionSize)
+			try AppendVarint(body, H3_SETTING_QPACK_BLOCKED_STREAMS)
+			try AppendVarint(body, s.qpackBlockedStreams)
+			try AppendVarint(dst, H3_FRAME_SETTINGS)
+			try AppendVarint(dst, body.Len() as U64)
+			dst.AppendSlice(body.AsSlice())
+		}
+		.PushPromise(pushId, encodedFields) => {
+			let body: List[U8] = []
+			try AppendVarint(body, pushId)
+			body.AppendSlice(encodedFields.AsSlice())
+			try AppendVarint(dst, H3_FRAME_PUSH_PROMISE)
+			try AppendVarint(dst, body.Len() as U64)
+			dst.AppendSlice(body.AsSlice())
+		}
+		.GoAway(streamId) => {
+			let body: List[U8] = []
+			try AppendVarint(body, streamId)
+			try AppendVarint(dst, H3_FRAME_GOAWAY)
+			try AppendVarint(dst, body.Len() as U64)
+			dst.AppendSlice(body.AsSlice())
+		}
+		.MaxPushId(pushId) => {
+			let body: List[U8] = []
+			try AppendVarint(body, pushId)
+			try AppendVarint(dst, H3_FRAME_MAX_PUSH_ID)
+			try AppendVarint(dst, body.Len() as U64)
+			dst.AppendSlice(body.AsSlice())
+		}
+	}
+	.Ok(.())
+}
+
+/// Decodes a single RFC 9114 HTTP/3 frame at `raw[off..]`, returning `(frame, nextOffset)`.
+/// Rejects HTTP/2-reserved frame types (`0x02`, `0x06`, `0x08`, `0x09`) with `H3_FRAME_UNEXPECTED`.
+pub fun DecodeH3Frame(raw: Slice[U8], off: I64) -> struct(H3Frame, I64) ! QuicError {
+	let ftDec = try DecodeVarint(raw, off)
+	let ftype = ftDec.value
+	if ftype == 0x02u64 || ftype == 0x06u64 || ftype == 0x08u64 || ftype == 0x09u64 {
+		return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HTTP/2 reserved frame type forbidden in HTTP/3"))
+	}
+	let lenDec = try DecodeVarint(raw, ftDec.nextOffset)
+	let plen = lenDec.value as I64
+	let start = lenDec.nextOffset
+	if plen < 0 || plen > 16_777_216 || start + plen > raw.Len() {
+		return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "truncated or oversized HTTP/3 frame payload"))
+	}
+	let pslice = raw[start..start + plen]
+	let nextOff = start + plen
+
+	if ftype == H3_FRAME_DATA {
+		let d = List[U8].WithCapacity(plen)
+		d.AppendSlice(pslice)
+		return .Ok(.(H3Frame.Data(d), nextOff))
+	}
+	if ftype == H3_FRAME_HEADERS {
+		let h = List[U8].WithCapacity(plen)
+		h.AppendSlice(pslice)
+		return .Ok(.(H3Frame.Headers(h), nextOff))
+	}
+	if ftype == H3_FRAME_CANCEL_PUSH {
+		let idDec = try DecodeVarint(pslice, 0)
+		return .Ok(.(H3Frame.CancelPush(idDec.value), nextOff))
+	}
+	if ftype == H3_FRAME_SETTINGS {
+		var settings = H3Settings.Default()
+		var soff: I64 = 0
+		for soff < pslice.Len() {
+			let idDec = try DecodeVarint(pslice, soff)
+			let valDec = try DecodeVarint(pslice, idDec.nextOffset)
+			soff = valDec.nextOffset
+			if idDec.value == 0x02u64 || idDec.value == 0x03u64 || idDec.value == 0x04u64 || idDec.value == 0x05u64 {
+				return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/2 reserved setting forbidden in HTTP/3"))
+			}
+			if idDec.value == H3_SETTING_QPACK_MAX_TABLE_CAPACITY {
+				settings.qpackMaxTableCapacity = valDec.value
+			} else if idDec.value == H3_SETTING_MAX_FIELD_SECTION_SIZE {
+				settings.maxFieldSectionSize = valDec.value
+			} else if idDec.value == H3_SETTING_QPACK_BLOCKED_STREAMS {
+				settings.qpackBlockedStreams = valDec.value
+			}
+		}
+		return .Ok(.(H3Frame.Settings(settings), nextOff))
+	}
+	if ftype == H3_FRAME_PUSH_PROMISE {
+		let idDec = try DecodeVarint(pslice, 0)
+		let rest = List[U8].WithCapacity(pslice.Len() - idDec.nextOffset)
+		rest.AppendSlice(pslice[idDec.nextOffset..pslice.Len()])
+		return .Ok(.(H3Frame.PushPromise(idDec.value, rest), nextOff))
+	}
+	if ftype == H3_FRAME_GOAWAY {
+		let idDec = try DecodeVarint(pslice, 0)
+		return .Ok(.(H3Frame.GoAway(idDec.value), nextOff))
+	}
+	if ftype == H3_FRAME_MAX_PUSH_ID {
+		let idDec = try DecodeVarint(pslice, 0)
+		return .Ok(.(H3Frame.MaxPushId(idDec.value), nextOff))
+	}
+	// RFC 9114 §7.2.8: unknown extension frames are ignored by skipping their payload.
+	.Ok(.(H3Frame.Data([]), nextOff))
+}
+
+/// High-level HTTP/3 Request.
+pub struct H3Request {
+	pub streamId: U64
+	pub method: String
+	pub scheme: String
+	pub authority: String
+	pub path: String
+	pub headers: List[QpackHeader]
+	pub body: List[U8]
+}
+
+def H3Request {
+	pub fun Get(authority: String, path: String) -> H3Request {
+		H3Request{
+			streamId: 0u64
+			method: "GET"
+			scheme: "https"
+			authority: authority
+			path: path
+			headers: []
+			body: []
+		}
+	}
+
+	pub fun Post(authority: String, path: String, contentType: String, body: Slice[U8]) -> H3Request {
+		let b = List[U8].WithCapacity(body.Len())
+		b.AppendSlice(body)
+		H3Request{
+			streamId: 0u64
+			method: "POST"
+			scheme: "https"
+			authority: authority
+			path: path
+			headers: [QpackHeader{ name: "content-type"; value: contentType }]
+			body: b
+		}
+	}
+}
+
+/// High-level HTTP/3 Response.
+pub struct H3Response {
+	pub streamId: U64
+	pub status: I64
+	pub headers: List[QpackHeader]
+	pub body: List[U8]
+}
+
+def H3Response {
+	pub fun Text(status: I64, text: String) -> H3Response {
+		let b = List[U8].WithCapacity(text.Len())
+		b.AppendSlice(text.Bytes())
+		H3Response{
+			streamId: 0u64
+			status: status
+			headers: [QpackHeader{ name: "content-type"; value: "text/plain;charset=utf-8" }]
+			body: b
+		}
+	}
+
+	pub fun Json(status: I64, jsonStr: String) -> H3Response {
+		let b = List[U8].WithCapacity(jsonStr.Len())
+		b.AppendSlice(jsonStr.Bytes())
+		H3Response{
+			streamId: 0u64
+			status: status
+			headers: [QpackHeader{ name: "content-type"; value: "application/json" }]
+			body: b
+		}
+	}
+}
+
+/// Sans-IO RFC 9114 HTTP/3 session layered over a `QuicConnection`.
+pub struct H3Connection {
+	pub localSettings: H3Settings
+	pub peerSettings: ?H3Settings
+	pub controlStreamSent: Bool
+	pub goAwayStreamId: ?U64
+	pub dynTable: QpackDynamicTable
+	streamBufs: Map[U64, List[U8]]
+	streamCompleted: Map[U64, Bool]
+}
+
+def H3Connection {
+	pub fun New(settings: H3Settings) -> H3Connection {
+		H3Connection{
+			localSettings: settings
+			peerSettings: .None
+			controlStreamSent: false
+			goAwayStreamId: .None
+			dynTable: QpackDynamicTable.New(settings.qpackMaxTableCapacity as I64)
+			streamBufs: Map[U64, List[U8]].New()
+			streamCompleted: Map[U64, Bool].New()
+		}
+	}
+
+	/// Opens the HTTP/3 unidirectional Control Stream (`0x00`) and sends `SETTINGS`.
+	pub fun SendControlSettings(var self, var conn: QuicConnection) -> U64 ! QuicError {
+		let sid = try conn.OpenStream(false)
+		let wire: List[U8] = []
+		try AppendVarint(wire, H3_STREAM_CONTROL)
+		try EncodeH3Frame(wire, .Settings(self.localSettings))
+		try conn.StreamWrite(sid, wire.AsSlice(), false)
+		self.controlStreamSent = true
+		.Ok(sid)
+	}
+
+	/// Sends an HTTP/3 `GOAWAY` frame on `controlStreamId`.
+	pub fun SendGoAway(
+		var self,
+		var conn: QuicConnection,
+		controlStreamId: U64,
+		lastStreamId: U64,
+	) -> Unit ! QuicError {
+		let wire: List[U8] = []
+		try EncodeH3Frame(wire, .GoAway(lastStreamId))
+		try conn.StreamWrite(controlStreamId, wire.AsSlice(), false)
+		self.goAwayStreamId = .Some(lastStreamId)
+		.Ok(.())
+	}
+
+	/// Encodes and queues an HTTP/3 request on a new bidirectional QUIC stream, returning its stream ID.
+	pub fun SendRequest(var self, var conn: QuicConnection, req: H3Request) -> U64 ! QuicError {
+		let sid = try conn.OpenStream(true)
+		let hdrs: List[QpackHeader] = [
+			QpackHeader{ name: ":method"; value: req.method },
+			QpackHeader{ name: ":scheme"; value: req.scheme },
+			QpackHeader{ name: ":authority"; value: req.authority },
+			QpackHeader{ name: ":path"; value: req.path },
+		]
+		var i: I64 = 0
+		for i < req.headers.Len() {
+			hdrs.Push(req.headers[i])
+			i += 1
+		}
+		let qpackBytes = try QpackEncodeHeaders(hdrs, self.dynTable)
+		let wire = List[U8].WithCapacity(qpackBytes.Len() + req.body.Len() + 16)
+		try EncodeH3Frame(wire, .Headers(qpackBytes))
+		if req.body.Len() > 0 {
+			try EncodeH3Frame(wire, .Data(req.body))
+		}
+		try conn.StreamWrite(sid, wire.AsSlice(), true)
+		.Ok(sid)
+	}
+
+	/// Encodes and queues an HTTP/3 response on bidirectional stream `streamId`.
+	pub fun SendResponse(var self, var conn: QuicConnection, streamId: U64, resp: H3Response) -> Unit ! QuicError {
+		let hdrs: List[QpackHeader] = [
+			QpackHeader{ name: ":status"; value: resp.status.ToString() },
+		]
+		var i: I64 = 0
+		for i < resp.headers.Len() {
+			hdrs.Push(resp.headers[i])
+			i += 1
+		}
+		let qpackBytes = try QpackEncodeHeaders(hdrs, self.dynTable)
+		let wire = List[U8].WithCapacity(qpackBytes.Len() + resp.body.Len() + 16)
+		try EncodeH3Frame(wire, .Headers(qpackBytes))
+		if resp.body.Len() > 0 {
+			try EncodeH3Frame(wire, .Data(resp.body))
+		}
+		try conn.StreamWrite(streamId, wire.AsSlice(), true)
+		.Ok(.())
+	}
+
+	/// Polls all readable QUIC streams on `conn`, processing Control streams and returning
+	/// any newly completed HTTP/3 requests (for Server) or responses (for Client).
+	pub fun PollRequests(var self, var conn: QuicConnection) -> List[H3Request] ! QuicError {
+		let out: List[H3Request] = []
+		let ids = conn.ReadableStreamIds()
+		var i: I64 = 0
+		for i < ids.Len() {
+			let sid = ids[i]
+			let rr = conn.StreamRead(sid)
+			let chunk = rr.0
+			let fin = rr.1
+			let buf = match self.streamBufs.Get(sid) {
+				.Some(existing) => existing
+				.None => {
+					let nb: List[U8] = []
+					self.streamBufs.Set(sid, nb)
+					nb
+				}
+			}
+			if chunk.Len() > 0 {
+				buf.AppendSlice(chunk.AsSlice())
+			}
+
+			// Check if unidirectional stream (bit 1 set: 2, 3, 6, 7...)
+			if (sid & 0x02u64) != 0u64 {
+				if buf.Len() > 0 {
+					try self.ProcessUniControlBuf(buf)
+				}
+				i += 1
+				continue
+			}
+
+			if fin && !(self.streamCompleted.Get(sid) ?? false) {
+				self.streamCompleted.Set(sid, true)
+				let req = try self.ParseRequestFrames(sid, buf.AsSlice())
+				out.Push(req)
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Polls all readable QUIC streams on `conn`, processing Control streams and returning completed HTTP/3 responses.
+	pub fun PollResponses(var self, var conn: QuicConnection) -> List[H3Response] ! QuicError {
+		let out: List[H3Response] = []
+		let ids = conn.ReadableStreamIds()
+		var i: I64 = 0
+		for i < ids.Len() {
+			let sid = ids[i]
+			let rr = conn.StreamRead(sid)
+			let chunk = rr.0
+			let fin = rr.1
+			let buf = match self.streamBufs.Get(sid) {
+				.Some(existing) => existing
+				.None => {
+					let nb: List[U8] = []
+					self.streamBufs.Set(sid, nb)
+					nb
+				}
+			}
+			if chunk.Len() > 0 {
+				buf.AppendSlice(chunk.AsSlice())
+			}
+			if (sid & 0x02u64) != 0u64 {
+				if buf.Len() > 0 {
+					try self.ProcessUniControlBuf(buf)
+				}
+				i += 1
+				continue
+			}
+			if fin && !(self.streamCompleted.Get(sid) ?? false) {
+				self.streamCompleted.Set(sid, true)
+				let resp = try self.ParseResponseFrames(sid, buf.AsSlice())
+				out.Push(resp)
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	fun ProcessUniControlBuf(var self, buf: List[U8]) -> Unit ! QuicError {
+		let sl = buf.AsSlice()
+		let stDec = try DecodeVarint(sl, 0)
+		if stDec.value != H3_STREAM_CONTROL {
+			return .Ok(.())
+		}
+		var off = stDec.nextOffset
+		for off < sl.Len() {
+			let fr = try DecodeH3Frame(sl, off)
+			off = fr.1
+			match fr.0 {
+				.Settings(s) => self.peerSettings = .Some(s)
+				.GoAway(id) => self.goAwayStreamId = .Some(id)
+				_ => {}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun ParseRequestFrames(self, sid: U64, raw: Slice[U8]) -> H3Request ! QuicError {
+		var method = ""
+		var scheme = ""
+		var authority = ""
+		var path = ""
+		let headers: List[QpackHeader] = []
+		let body: List[U8] = []
+		var off: I64 = 0
+		var sawHeaders = false
+		for off < raw.Len() {
+			let fr = try DecodeH3Frame(raw, off)
+			off = fr.1
+			match fr.0 {
+				.Headers(enc) => {
+					sawHeaders = true
+					let decoded = try QpackDecodeHeaders(enc.AsSlice(), self.dynTable)
+					var hi: I64 = 0
+					for hi < decoded.Len() {
+						let h = decoded[hi]
+						if h.name == ":method" {
+							method = h.value
+						} else if h.name == ":scheme" {
+							scheme = h.value
+						} else if h.name == ":authority" {
+							authority = h.value
+						} else if h.name == ":path" {
+							path = h.value
+						} else {
+							headers.Push(h)
+						}
+						hi += 1
+					}
+				}
+				.Data(d) => body.AppendSlice(d.AsSlice())
+				_ => return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "unexpected frame on HTTP/3 request stream"))
+			}
+		}
+		if !sawHeaders || method.Len() == 0 {
+			return .Err(QuicError.New(.Http3Error, H3_MESSAGE_ERROR, "HTTP/3 request missing :method HEADERS"))
+		}
+		.Ok(H3Request{
+			streamId: sid
+			method: method
+			scheme: scheme
+			authority: authority
+			path: path
+			headers: headers
+			body: body
+		})
+	}
+
+	fun ParseResponseFrames(self, sid: U64, raw: Slice[U8]) -> H3Response ! QuicError {
+		var status: I64 = 0
+		let headers: List[QpackHeader] = []
+		let body: List[U8] = []
+		var off: I64 = 0
+		var sawHeaders = false
+		for off < raw.Len() {
+			let fr = try DecodeH3Frame(raw, off)
+			off = fr.1
+			match fr.0 {
+				.Headers(enc) => {
+					sawHeaders = true
+					let decoded = try QpackDecodeHeaders(enc.AsSlice(), self.dynTable)
+					var hi: I64 = 0
+					for hi < decoded.Len() {
+						let h = decoded[hi]
+						if h.name == ":status" {
+							status = I64.Parse(h.value) ?? 0
+						} else {
+							headers.Push(h)
+						}
+						hi += 1
+					}
+				}
+				.Data(d) => body.AppendSlice(d.AsSlice())
+				_ => return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "unexpected frame on HTTP/3 response stream"))
+			}
+		}
+		if !sawHeaders || status <= 0 {
+			return .Err(QuicError.New(.Http3Error, H3_MESSAGE_ERROR, "HTTP/3 response missing :status HEADERS"))
+		}
+		.Ok(H3Response{
+			streamId: sid
+			status: status
+			headers: headers
+			body: body
+		})
+	}
+}

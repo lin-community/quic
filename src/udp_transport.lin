@@ -1,0 +1,286 @@
+//! Native `std.net.UdpSocket` implementation of `QuicUdpTransport`, plus live `H3Server` & `H3Client`
+//! isolated behind `@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)` so pure Sans-IO core
+//! compiles cleanly on `wasm32-wasi`, `js-none`, and embedded targets.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.time
+
+/// Native UDP socket adapter implementing the `QuicUdpTransport` DIP trait.
+pub struct NativeUdpTransport {
+	socket: net.UdpSocket
+	boundPort: U16
+}
+
+def NativeUdpTransport {
+	pub fun Bind(listenAddr: String, readTimeoutMs: I64) -> NativeUdpTransport ! QuicError {
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "invalid UDP address: " + listenAddr))
+		}
+		var sock = match net.UdpSocket.Bind(addr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP bind failed: " + e.ToString()))
+		}
+		if readTimeoutMs > 0 {
+			sock.SetReadTimeout(time.Duration.FromMillis(readTimeoutMs))
+			sock.SetWriteTimeout(time.Duration.FromMillis(readTimeoutMs))
+		}
+		let port = sock.Port()
+		.Ok(NativeUdpTransport{ socket: sock; boundPort: port })
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	pub fun Close(var self) {
+		self.socket.Close()
+	}
+}
+
+def NativeUdpTransport: QuicUdpTransport {
+	pub fun SendTo(var self, data: Slice[U8], peerAddr: String) -> I64 ! QuicError {
+		let addr = match net.SocketAddr.Parse(peerAddr) {
+			.Some(a) => a
+			.None => return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "invalid peer UDP address: " + peerAddr))
+		}
+		match self.socket.SendTo(data, addr) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP sendTo failed: " + e.ToString()))
+		}
+	}
+
+	pub fun RecvFrom(var self, buf: List[U8], maxBytes: I64) -> ?struct(I64, String) ! QuicError {
+		match self.socket.RecvFrom(buf, maxBytes) {
+			.Ok(meta) => .Ok(.Some(.(meta.n, meta.from.ToString())))
+			.Err(_) => .Ok(.None)
+		}
+	}
+}
+
+/// Live UDP HTTP/3 Server powered by Sans-IO `QuicConnection` + `H3Connection`.
+pub struct H3Server {
+	transport: NativeUdpTransport
+	config: QuicConfig
+	handler: (H3Request) -> H3Response
+	stopped: ^atomic.Bool
+}
+
+def H3Server {
+	pub fun Bind(listenAddr: String, cfg: QuicConfig, handler: (H3Request) -> H3Response) -> H3Server ! QuicError {
+		try cfg.Validate()
+		let tr = try NativeUdpTransport.Bind(listenAddr, 50)
+		.Ok(H3Server{
+			transport: tr
+			config: cfg
+			handler: handler
+			stopped: box atomic.Bool.New(false)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.transport.Port()
+	}
+
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var tr = self.transport
+		tr.Close()
+	}
+
+	pub fun ServeLoop(self) {
+		var tr = self.transport
+		let conns = Map[String, ^QuicConnection].New()
+		let h3s = Map[String, ^H3Connection].New()
+		let rxBuf = List[U8].WithCapacity(2048)
+		var connSeq: U64 = 1u64
+
+		for !(*self.stopped).Load() {
+			rxBuf.Clear()
+			let recvRes = match tr.RecvFrom(rxBuf, 2048) {
+				.Ok(opt) => opt
+				.Err(_) => .None
+			}
+			let nowMs = time.SystemTime.Now().UnixMillis()
+			if let .Some(pktInfo) = recvRes {
+				let n = pktInfo.0
+				let peer = pktInfo.1
+				if n > 0 {
+					let connBox = match conns.Get(peer) {
+						.Some(cb) => cb
+						.None => {
+							connSeq += 1u64
+							match QuicConnection.NewServer(peer, self.config, 0x9900u64 + connSeq) {
+								.Ok(nc) => {
+									let b = box nc
+									conns.Set(peer, b)
+									h3s.Set(peer, box H3Connection.New(H3Settings.Default()))
+									b
+								}
+								.Err(_) => continue
+							}
+						}
+					}
+					let h3Box = match h3s.Get(peer) {
+						.Some(hb) => hb
+						.None => {
+							let hb = box H3Connection.New(H3Settings.Default())
+							h3s.Set(peer, hb)
+							hb
+						}
+					}
+					match (*connBox).OnDatagramReceived(rxBuf.AsSlice()[0..n], peer, nowMs) {
+						.Ok(.Some(retryDgram)) => {
+							_ = tr.SendTo(retryDgram.bytes.AsSlice(), retryDgram.peerAddr)
+						}
+						.Ok(.None) => {}
+						.Err(_) => {}
+					}
+					if (*connBox).IsEstablished() {
+						if !(*h3Box).controlStreamSent {
+							_ = (*h3Box).SendControlSettings(var *connBox)
+						}
+						if let .Ok(reqs) = (*h3Box).PollRequests(var *connBox) {
+							var ri: I64 = 0
+							for ri < reqs.Len() {
+								let req = reqs[ri]
+								let resp = self.handler(req)
+								_ = (*h3Box).SendResponse(var *connBox, req.streamId, resp)
+								ri += 1
+							}
+						}
+					}
+					// Drain outbound datagrams
+					var burst: I64 = 0
+					for burst < 32 {
+						match (*connBox).PollTransmit(nowMs) {
+							.Ok(.Some(outDgram)) => {
+								_ = tr.SendTo(outDgram.bytes.AsSlice(), outDgram.peerAddr)
+							}
+							_ => break
+						}
+						burst += 1
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Live UDP HTTP/3 Client powered by Sans-IO `QuicConnection` + `H3Connection`.
+pub struct H3Client {
+	transport: NativeUdpTransport
+	conn: ^QuicConnection
+	h3: ^H3Connection
+}
+
+def H3Client {
+	/// Connects to a QUIC/HTTP/3 server at `serverAddr` and completes the 1-RTT handshake.
+	pub fun Connect(serverAddr: String, cfg: QuicConfig) -> H3Client ! QuicError {
+		let tr = try NativeUdpTransport.Bind("127.0.0.1:0", 50)
+		let now0 = time.SystemTime.Now().UnixMillis()
+		let conn = try QuicConnection.NewClient(serverAddr, cfg, (now0 as U64) ^ 0xA5A5u64)
+		let h3 = H3Connection.New(H3Settings.Default())
+		let cli = H3Client{ transport: tr; conn: box conn; h3: box h3 }
+		try cli.DriveHandshake(3000)
+		.Ok(cli)
+	}
+
+	fun DriveHandshake(self, timeoutMs: I64) -> Unit ! QuicError {
+		var tr = self.transport
+		let deadline = time.SystemTime.Now().UnixMillis() + timeoutMs
+		let rxBuf = List[U8].WithCapacity(2048)
+
+		for !(*self.conn).IsEstablished() {
+			let nowMs = time.SystemTime.Now().UnixMillis()
+			if nowMs > deadline {
+				return .Err(QuicError.New(.IoError, ERR_CONNECTION_REFUSED, "QUIC handshake timed out"))
+			}
+			var burst: I64 = 0
+			for burst < 8 {
+				match (*self.conn).PollTransmit(nowMs) {
+					.Ok(.Some(d)) => _ = try tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
+					.Ok(.None) => break
+					.Err(e) => return .Err(e)
+				}
+				burst += 1
+			}
+			rxBuf.Clear()
+			if let .Ok(.Some(pkt)) = tr.RecvFrom(rxBuf, 2048) {
+				if pkt.0 > 0 {
+					_ = try (*self.conn).OnDatagramReceived(rxBuf.AsSlice()[0..pkt.0], pkt.1, nowMs)
+				}
+			}
+		}
+		// Flush Client Finished + Control SETTINGS
+		let nowDone = time.SystemTime.Now().UnixMillis()
+		_ = try (*self.h3).SendControlSettings(var *self.conn)
+		var flush: I64 = 0
+		for flush < 8 {
+			match (*self.conn).PollTransmit(nowDone) {
+				.Ok(.Some(d)) => _ = try tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
+				.Ok(.None) => break
+				.Err(e) => return .Err(e)
+			}
+			flush += 1
+		}
+		.Ok(.())
+	}
+
+	/// Sends an HTTP/3 request over the established QUIC connection and awaits its response.
+	pub fun Request(self, req: H3Request, timeoutMs: I64) -> H3Response ! QuicError {
+		var tr = self.transport
+		let sid = try (*self.h3).SendRequest(var *self.conn, req)
+		let deadline = time.SystemTime.Now().UnixMillis() + timeoutMs
+		let rxBuf = List[U8].WithCapacity(2048)
+
+		for true {
+			let nowMs = time.SystemTime.Now().UnixMillis()
+			if nowMs > deadline {
+				return .Err(QuicError.New(.IoError, H3_REQUEST_INCOMPLETE, "HTTP/3 response timed out"))
+			}
+			var burst: I64 = 0
+			for burst < 16 {
+				match (*self.conn).PollTransmit(nowMs) {
+					.Ok(.Some(d)) => _ = try tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
+					.Ok(.None) => break
+					.Err(e) => return .Err(e)
+				}
+				burst += 1
+			}
+			rxBuf.Clear()
+			if let .Ok(.Some(pkt)) = tr.RecvFrom(rxBuf, 2048) {
+				if pkt.0 > 0 {
+					_ = try (*self.conn).OnDatagramReceived(rxBuf.AsSlice()[0..pkt.0], pkt.1, nowMs)
+					let resps = try (*self.h3).PollResponses(var *self.conn)
+					var ri: I64 = 0
+					for ri < resps.Len() {
+						if resps[ri].streamId == sid {
+							return .Ok(resps[ri])
+						}
+						ri += 1
+					}
+				}
+			}
+		}
+		.Err(QuicError.New(.IoError, H3_REQUEST_INCOMPLETE, "HTTP/3 response loop exited"))
+	}
+
+	pub fun Close(self) {
+		(*self.conn).Close(true, H3_NO_ERROR, "client shutdown")
+		var tr = self.transport
+		let nowMs = time.SystemTime.Now().UnixMillis()
+		if let .Ok(.Some(d)) = (*self.conn).PollTransmit(nowMs) {
+			_ = tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
+		}
+		tr.Close()
+	}
+}

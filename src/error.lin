@@ -1,0 +1,82 @@
+//! Structured error types and RFC 9000 / RFC 9114 wire error codes for `quic`.
+
+/// RFC 9000 §20.1 QUIC transport error codes.
+pub const ERR_NO_ERROR: U64 = 0x00u64
+pub const ERR_INTERNAL_ERROR: U64 = 0x01u64
+pub const ERR_CONNECTION_REFUSED: U64 = 0x02u64
+pub const ERR_FLOW_CONTROL_ERROR: U64 = 0x03u64
+pub const ERR_STREAM_LIMIT_ERROR: U64 = 0x04u64
+pub const ERR_STREAM_STATE_ERROR: U64 = 0x05u64
+pub const ERR_FINAL_SIZE_ERROR: U64 = 0x06u64
+pub const ERR_FRAME_ENCODING_ERROR: U64 = 0x07u64
+pub const ERR_TRANSPORT_PARAMETER_ERROR: U64 = 0x08u64
+pub const ERR_CONNECTION_ID_LIMIT_ERROR: U64 = 0x09u64
+pub const ERR_PROTOCOL_VIOLATION: U64 = 0x0Au64
+pub const ERR_INVALID_TOKEN: U64 = 0x0Bu64
+pub const ERR_APPLICATION_ERROR: U64 = 0x0Cu64
+pub const ERR_CRYPTO_BUFFER_EXCEEDED: U64 = 0x0Du64
+pub const ERR_KEY_UPDATE_ERROR: U64 = 0x0Eu64
+pub const ERR_AEAD_LIMIT_REACHED: U64 = 0x0Fu64
+pub const ERR_CRYPTO_ERROR_BASE: U64 = 0x0100u64
+
+/// RFC 9114 §8.1 HTTP/3 application error codes.
+pub const H3_NO_ERROR: U64 = 0x0100u64
+pub const H3_GENERAL_PROTOCOL_ERROR: U64 = 0x0101u64
+pub const H3_INTERNAL_ERROR: U64 = 0x0102u64
+pub const H3_STREAM_CREATION_ERROR: U64 = 0x0103u64
+pub const H3_CLOSED_CRITICAL_STREAM: U64 = 0x0104u64
+pub const H3_FRAME_UNEXPECTED: U64 = 0x0105u64
+pub const H3_FRAME_ERROR: U64 = 0x0106u64
+pub const H3_EXCESSIVE_LOAD: U64 = 0x0107u64
+pub const H3_ID_ERROR: U64 = 0x0108u64
+pub const H3_SETTINGS_ERROR: U64 = 0x0109u64
+pub const H3_MISSING_SETTINGS: U64 = 0x010Au64
+pub const H3_REQUEST_REJECTED: U64 = 0x010Bu64
+pub const H3_REQUEST_CANCELLED: U64 = 0x010Cu64
+pub const H3_REQUEST_INCOMPLETE: U64 = 0x010Du64
+pub const H3_MESSAGE_ERROR: U64 = 0x010Eu64
+pub const H3_QPACK_DECOMPRESSION_FAILED: U64 = 0x0200u64
+
+/// Categorized error kinds for QUIC, QPACK, and HTTP/3 operations.
+pub enum QuicErrorKind {
+	InvalidVarint
+	FrameEncoding
+	ProtocolViolation
+	CryptoFailed
+	InvalidToken
+	AmplificationBlocked
+	FlowControl
+	StreamLimit
+	StreamState
+	PathValidationFailed
+	ZeroRttRejected
+	QpackError
+	Http3Error
+	IoError
+	Closed
+}
+
+def QuicErrorKind: Eq {
+	pub fun Eq(self, other: QuicErrorKind) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// Structured error returned by all `quic` APIs.
+pub struct QuicError {
+	pub kind: QuicErrorKind
+	pub wireCode: U64
+	pub message: String
+}
+
+def QuicError {
+	pub fun New(kind: QuicErrorKind, wireCode: U64, message: String) -> QuicError {
+		QuicError{ kind: kind; wireCode: wireCode; message: message }
+	}
+}
+
+def QuicError: ToString {
+	pub fun ToString(self) -> String {
+		"quic(0x" + self.wireCode.ToString() + "): " + self.message
+	}
+}

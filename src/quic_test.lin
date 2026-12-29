@@ -1,0 +1,639 @@
+//! Comprehensive unit, RFC vector, adversarial security, 15% loss/reorder simulation,
+//! NAT-rebinding connection migration, QPACK/HTTP3, and live UDP loopback tests for `quic`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.crypto
+import std.testing
+
+fun MakeSeed32(tag: U8) -> Array[U8, 32] {
+	var arr: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		arr[i] = (tag as I64 * 31 + i * 17 + 5 & 0xFF) as U8
+		i += 1
+	}
+	arr
+}
+
+fun HexBytes(hex: String) -> List[U8] {
+	match bytes.HexDecode(hex) {
+		.Ok(v) => v
+		.Err(_) => panic "invalid test hex"
+	}
+}
+
+fun DriveSansIoPair(
+	var cli: QuicConnection,
+	var srv: QuicConnection,
+	var cliTr: MemoryLossyTransport,
+	var srvTr: MemoryLossyTransport,
+	rounds: I64,
+	startMs: I64,
+) -> Unit ! QuicError {
+	let rxBuf = List[U8].WithCapacity(2048)
+	var nowMs = startMs
+	var r: I64 = 0
+	for r < rounds {
+		var b: I64 = 0
+		for b < 16 {
+			match cli.PollTransmit(nowMs) {
+				.Ok(.Some(d)) => _ = try cliTr.SendTo(d.bytes.AsSlice(), d.peerAddr)
+				.Ok(.None) => break
+				.Err(e) => return .Err(e)
+			}
+			b += 1
+		}
+		cliTr.FlushToPeer(var srvTr)
+
+		for true {
+			rxBuf.Clear()
+			match srvTr.RecvFrom(rxBuf, 2048) {
+				.Ok(.Some(pkt)) => {
+					if let .Some(retryDgram) = try srv.OnDatagramReceived(rxBuf.AsSlice()[0..pkt.0], pkt.1, nowMs) {
+						_ = try srvTr.SendTo(retryDgram.bytes.AsSlice(), retryDgram.peerAddr)
+					}
+				}
+				.Ok(.None) => break
+				.Err(e) => return .Err(e)
+			}
+		}
+
+		var sb: I64 = 0
+		for sb < 16 {
+			match srv.PollTransmit(nowMs) {
+				.Ok(.Some(d)) => _ = try srvTr.SendTo(d.bytes.AsSlice(), d.peerAddr)
+				.Ok(.None) => break
+				.Err(e) => return .Err(e)
+			}
+			sb += 1
+		}
+		srvTr.FlushToPeer(var cliTr)
+
+		for true {
+			rxBuf.Clear()
+			match cliTr.RecvFrom(rxBuf, 2048) {
+				.Ok(.Some(pkt)) => {
+					_ = try cli.OnDatagramReceived(rxBuf.AsSlice()[0..pkt.0], pkt.1, nowMs)
+				}
+				.Ok(.None) => break
+				.Err(e) => return .Err(e)
+			}
+		}
+
+		nowMs += 40
+		cli.OnTimeout(nowMs)
+		srv.OnTimeout(nowMs)
+		r += 1
+	}
+	.Ok(.())
+}
+
+@Test
+pub fun TestVarintAndPacketNumberCodecAndAdversarialRejects(t: ^testing.Test) {
+	let cases: List[U64] = [
+		0u64, 1u64, 63u64, 64u64, 16_383u64, 16_384u64, 1_073_741_823u64, 1_073_741_824u64,
+		MAX_VARINT,
+	]
+	let buf: List[U8] = []
+	var i: I64 = 0
+	for i < cases.Len() {
+		buf.Clear()
+		let v = cases[i]
+		t.Assert(AppendVarint(buf, v).IsOk())
+		t.Equal(buf.Len(), VarintEncodedLen(v))
+		let dec = match DecodeVarint(buf.AsSlice(), 0) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(dec.value, v)
+		t.Equal(dec.nextOffset, buf.Len())
+		i += 1
+	}
+
+	// Adversarial: > MAX_VARINT rejected
+	buf.Clear()
+	t.Assert(AppendVarint(buf, MAX_VARINT + 1u64).IsErr())
+
+	// Adversarial: truncated 2/4/8-byte varints rejected
+	let trunc2: Array[U8, 1] = [0x40u8]
+	let trunc4: Array[U8, 3] = [0x80u8, 0x01u8, 0x02u8]
+	let trunc8: Array[U8, 5] = [0xC0u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+	t.Assert(DecodeVarint(trunc2.AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarint(trunc4.AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarint(trunc8.AsSlice(), 0).IsErr())
+
+	// RFC 9000 Appendix A.3 packet number wraparound reconstruction
+	t.Equal(DecodePacketNumber(0xA82F30EA, 0x9B32u64, 2), 0xA82F9B32u64)
+	t.Equal(DecodePacketNumber(255, 0x01u64, 1), 257u64)
+}
+
+@Test
+pub fun TestRfc9001InitialSecretsAndHeaderProtectionVectors(t: ^testing.Test) {
+	// RFC 9001 Appendix A.1 official QUIC v1 Initial DCID = 0x8394c8f03e515708
+	let dcid = HexBytes("8394c8f03e515708")
+	let kp = match DeriveInitialKeyPair(dcid.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		bytes.HexEncodeSlice(kp.initialSecret.AsSlice()),
+		"7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44",
+	)
+	t.Equal(bytes.HexEncodeSlice(kp.clientKeys.key.AsSlice()), "1f369613dd76d5467730efcbe3b1a22d")
+	t.Equal(bytes.HexEncodeSlice(kp.clientKeys.iv.AsSlice()), "fa044b2f42a3fd3b46fb255c")
+	t.Equal(bytes.HexEncodeSlice(kp.clientKeys.hp.AsSlice()), "9f50449e04a0e810283a1e9933adedd2")
+	t.Equal(bytes.HexEncodeSlice(kp.serverKeys.key.AsSlice()), "cf3a5331653c364c88f0f379b6067e37")
+	t.Equal(bytes.HexEncodeSlice(kp.serverKeys.iv.AsSlice()), "0ac1493ca1905853b0bba03e")
+	t.Equal(bytes.HexEncodeSlice(kp.serverKeys.hp.AsSlice()), "c206b8d9b9f0f37644430b490eeaa314")
+
+	// RFC 9001 Appendix A.2 header protection mask check (sample = first 16 bytes of ciphertext)
+	let sample = HexBytes("d1b1c98dd7689fb8ec11d242b123dc9b")
+	let mask = match kp.clientKeys.ComputeHeaderMask(sample.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(bytes.HexEncodeSlice(mask.AsSlice()), "437b9aec36")
+
+	// ChaCha20-Poly1305 packet protect + unprotect roundtrip
+	let ccSec = MakeSeed32(7u8)
+	let ccKeys = match DerivePacketKeys(.ChaCha20Poly1305Sha256, CopyBytes(ccSec.AsSlice())) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pt: List[U8] = []
+	t.Assert(EncodeFrame(pt, .Ping).IsOk())
+	let pkt = match BuildProtectedPacket(.OneRtt, dcid.AsSlice(), [], [], 42u64, 40, false, ccKeys, pt.AsSlice(), 0) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let unp = match UnprotectPacket(pkt.AsSlice(), dcid.Len(), 40, ccKeys) {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(unp.packetNumber, 42u64)
+
+	// Tampered byte must fail AEAD authentication
+	pkt[pkt.Len() - 1] = pkt[pkt.Len() - 1] ^ 0x01u8
+	t.Assert(UnprotectPacket(pkt.AsSlice(), dcid.Len(), 40, ccKeys).IsErr())
+}
+
+@Test
+pub fun TestAntiAmplification3xRetryAndZeroRttGuard(t: ^testing.Test) {
+	// 1. 0-RTT is strictly OFF by default unless anti-replay guard is explicitly installed
+	var badCfg = QuicConfig.DefaultClient("edge.local")
+	badCfg.enable0Rtt = true
+	t.Assert(badCfg.Validate().IsErr())
+	badCfg.allow0RttReplayGuardInstalled = true
+	t.Assert(badCfg.Validate().IsOk())
+
+	// 2. Retry token forgery / wrong IP / expiry rejected + RFC 9001 §5.8 Integrity Tag verified
+	let secret = MakeSeed32(99u8)
+	let codec = RetryTokenCodec.New(secret)
+	let odcid = HexBytes("0102030405060708")
+	let tok = codec.Issue("198.51.100.10:54321", odcid.AsSlice(), 10_000)
+	t.Assert(codec.Verify(tok.AsSlice(), "198.51.100.10:54321", 15_000, 30_000).IsOk())
+	// Wrong peer address rejected
+	t.Assert(codec.Verify(tok.AsSlice(), "198.51.100.11:54321", 15_000, 30_000).IsErr())
+	// Expired token rejected
+	t.Assert(codec.Verify(tok.AsSlice(), "198.51.100.10:54321", 50_000, 30_000).IsErr())
+	// Forged token byte rejected
+	let forged = CopyBytes(tok.AsSlice())
+	forged[forged.Len() - 1] ^= 0xFFu8
+	t.Assert(codec.Verify(forged.AsSlice(), "198.51.100.10:54321", 15_000, 30_000).IsErr())
+
+	// 3. Server with requireRetry rejects undersized (<1200B) Initial and issues valid Retry on >=1200B Initial
+	let srvSeed = MakeSeed32(11u8)
+	var srvCfg = QuicConfig.DefaultServer(srvSeed, secret)
+	srvCfg.requireRetry = true
+	var cliCfg = QuicConfig.DefaultClient("localhost")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = match QuicConnection.NewClient("127.0.0.1:4433", cliCfg, 1001u64) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var srv = match QuicConnection.NewServer("127.0.0.1:50000", srvCfg, 2002u64) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Strict anti-amplification budget before receiving anything is 0
+	t.Equal(srv.RemainingAmplificationBudget(), 0)
+	// Undersized Initial (<1200B) rejected immediately
+	let tinyInit = List[U8].WithCapacity(64)
+	tinyInit.Push(0xC0u8)
+	AppendBeU32(tinyInit, QUIC_VERSION_1)
+	tinyInit.Push(8u8)
+	tinyInit.AppendSlice(odcid.AsSlice())
+	tinyInit.Push(8u8)
+	tinyInit.AppendSlice(odcid.AsSlice())
+	tinyInit.Push(0u8)
+	tinyInit.Push(24u8)
+	var pi: I64 = 0
+	for pi < 24 {
+		tinyInit.Push(0u8)
+		pi += 1
+	}
+	t.Assert(srv.OnDatagramReceived(tinyInit.AsSlice(), "127.0.0.1:50000", 10_000).IsErr())
+
+	// Full Retry -> Initial -> Handshake -> 1-RTT completion
+	var cliTr = MemoryLossyTransport.New("127.0.0.1:50000", 0, 0, 1u64)
+	var srvTr = MemoryLossyTransport.New("127.0.0.1:4433", 0, 0, 2u64)
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 10, 10_000).IsOk())
+	t.Assert(cli.IsEstablished())
+	t.Assert(srv.IsEstablished())
+	t.Assert(srv.addressValidated)
+	t.Assert(srv.bytesSentBeforeValidation <= srv.bytesRecvBeforeValidation * ANTI_AMPLIFICATION_FACTOR)
+}
+
+@Test
+pub fun TestLossDetectionCongestionControlAnd15PctLossRecovery(t: ^testing.Test) {
+	// 1. RFC 9002 RTT + PTO exponential backoff + Cubic vs NewReno unit verification
+	var ld = LossDetectionState.New(.Cubic)
+	let initCwnd = ld.cc.cwnd
+	ld.OnPacketSent(SentPacketInfo{
+		space: .ApplicationData
+		pn: 0u64
+		sentAtMs: 1000
+		sentBytes: 1200
+		ackEliciting: true
+		inFlight: true
+		payloadFrames: [.Ping]
+	})
+	ld.OnPacketSent(SentPacketInfo{
+		space: .ApplicationData
+		pn: 1u64
+		sentAtMs: 1003
+		sentBytes: 1200
+		ackEliciting: true
+		inFlight: true
+		payloadFrames: [.Ping]
+	})
+	ld.OnPacketSent(SentPacketInfo{
+		space: .ApplicationData
+		pn: 2u64
+		sentAtMs: 1004
+		sentBytes: 1200
+		ackEliciting: true
+		inFlight: true
+		payloadFrames: [.Ping]
+	})
+	ld.OnPacketSent(SentPacketInfo{
+		space: .ApplicationData
+		pn: 3u64
+		sentAtMs: 1005
+		sentBytes: 1200
+		ackEliciting: true
+		inFlight: true
+		payloadFrames: [.Ping]
+	})
+	// ACK packet 3 at 1034ms (RTT=29ms, lossDelay=32ms): pn 0 hits kPacketThreshold=3, pn 1 & 2 not yet expired
+	let lost = ld.OnAckReceived(.ApplicationData, 3u64, 2, [AckRange{ smallest: 3u64; largest: 3u64 }], 1034, true)
+	t.Equal(lost.Len(), 1)
+	t.Equal(lost[0].pn, 0u64)
+	// Advancing past lossDelay (32ms) triggers RFC 9002 time-threshold loss on pn 1 & pn 2
+	let timeLost = ld.DetectLostPackets(.ApplicationData, 1040)
+	t.Equal(timeLost.Len(), 2)
+	t.Assert(ld.cc.cwnd < initCwnd)
+	t.Assert(ld.rtt.hasSample)
+	t.Assert(ld.rtt.PtoMs(1) == ld.rtt.PtoMs(0) * 2)
+
+	// 2. End-to-end 15% simulated packet loss + reordering over MemoryLossyTransport
+	let srvSeed = MakeSeed32(22u8)
+	let srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(33u8))
+	var cliCfg = QuicConfig.DefaultClient("lossy.local")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+	var cli = match QuicConnection.NewClient("10.0.0.1:443", cliCfg, 777u64) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var srv = match QuicConnection.NewServer("10.0.0.2:55555", srvCfg, 888u64) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cliTr = MemoryLossyTransport.New("10.0.0.2:55555", 0, 0, 3u64)
+	var srvTr = MemoryLossyTransport.New("10.0.0.1:443", 0, 0, 4u64)
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 6, 1000).IsOk())
+	t.Assert(cli.IsEstablished() && srv.IsEstablished())
+
+	// Now turn on 15% loss + reorder every 2 packets and send 8 KiB across 2 streams
+	cliTr.lossPermille = 150
+	cliTr.reorderEvery = 2
+	srvTr.lossPermille = 150
+	srvTr.reorderEvery = 2
+
+	let sid1 = match cli.OpenStream(true) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let payload = List[U8].WithCapacity(8192)
+	var pi: I64 = 0
+	for pi < 8192 {
+		payload.Push((pi * 37 + 11 & 0xFF) as U8)
+		pi += 1
+	}
+	t.Assert(cli.StreamWrite(sid1, payload.AsSlice(), true).IsOk())
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 40, 2000).IsOk())
+
+	let rr = srv.StreamRead(sid1)
+	t.Assert(rr.1)
+	t.Equal(rr.0.Len(), 8192)
+	t.Assert(SlicesEq(rr.0.AsSlice(), payload.AsSlice()))
+	t.Assert(cliTr.droppedCount + srvTr.droppedCount > 0)
+}
+
+@Test
+pub fun TestConnectionMigrationNatRebindingAndKeyUpdate(t: ^testing.Test) {
+	let srvSeed = MakeSeed32(44u8)
+	let srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(55u8))
+	var cliCfg = QuicConfig.DefaultClient("migrate.local")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = match QuicConnection.NewClient("192.0.2.1:443", cliCfg, 303u64) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var srv = match QuicConnection.NewServer("198.51.100.5:40001", srvCfg, 404u64) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cliTr = MemoryLossyTransport.New("198.51.100.5:40001", 0, 0, 5u64)
+	var srvTr = MemoryLossyTransport.New("192.0.2.1:443", 0, 0, 6u64)
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 8, 1000).IsOk())
+	t.Assert(cli.IsEstablished() && srv.IsEstablished())
+	t.Assert(cli.peerCids.Len() >= 1)
+
+	let sid = match cli.OpenStream(true) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(cli.StreamWrite(sid, "before-migration:".Bytes(), false).IsOk())
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 3, 1500).IsOk())
+
+	// Simulate NAT rebinding (client source IP/port changes mid-stream) + active PATH_CHALLENGE migration
+	cliTr.RebindLocalAddr("203.0.113.99:61234")
+	t.Assert(cli.MigratePath("192.0.2.1:443").IsOk())
+	t.Assert(cli.StreamWrite(sid, "after-migration".Bytes(), true).IsOk())
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 6, 2000).IsOk())
+
+	t.Equal(srv.peerAddr, "203.0.113.99:61234")
+	t.Assert(srv.migrationCount >= 1)
+	t.Assert(cli.pathValidation.validated)
+	t.Assert(srv.pathValidation.validated)
+
+	let rr = srv.StreamRead(sid)
+	t.Assert(rr.1)
+	t.Equal(BytesToString(rr.0.AsSlice()), "before-migration:after-migration")
+
+	// RFC 9001 §6 1-RTT Key Update (`quic ku`)
+	t.Assert(cli.TriggerKeyUpdate().IsOk())
+	t.Assert(srv.TriggerKeyUpdate().IsOk())
+	let sid2 = match cli.OpenStream(true) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(cli.StreamWrite(sid2, "post-key-update".Bytes(), true).IsOk())
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 4, 2500).IsOk())
+	let rr2 = srv.StreamRead(sid2)
+	t.Assert(rr2.1)
+	t.Equal(BytesToString(rr2.0.AsSlice()), "post-key-update")
+}
+
+@Test
+pub fun TestQpack99StaticTableDynamicTableAndHttp3Framing(t: ^testing.Test) {
+	// Verify all 99 RFC 9204 Appendix A static entries are populated and index 99 is None
+	var idx: I64 = 0
+	for idx < QPACK_STATIC_TABLE_LEN {
+		t.Assert(QpackStaticEntry(idx).IsSome())
+		idx += 1
+	}
+	t.Assert(QpackStaticEntry(99).IsNone())
+
+	// Dynamic table insertion, lookup, and FIFO eviction
+	var dynTab = QpackDynamicTable.New(128)
+	let i0 = match dynTab.Insert("x-custom-trace", "abc123") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(i0, 0)
+	let hdrs: List[QpackHeader] = [
+		QpackHeader{ name: ":method"; value: "GET" },
+		QpackHeader{ name: ":scheme"; value: "https" },
+		QpackHeader{ name: ":path"; value: "/api/v1/quic" },
+		QpackHeader{ name: ":authority"; value: "edge.lin-lang.org" },
+		QpackHeader{ name: "x-custom-trace"; value: "abc123" },
+		QpackHeader{ name: "x-extra"; value: "pure-lin" },
+	]
+	let enc = match QpackEncodeHeaders(hdrs, dynTab) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dec = match QpackDecodeHeaders(enc.AsSlice(), dynTab) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dec.Len(), hdrs.Len())
+	var hi: I64 = 0
+	for hi < hdrs.Len() {
+		t.Equal(dec[hi].name, hdrs[hi].name)
+		t.Equal(dec[hi].value, hdrs[hi].value)
+		hi += 1
+	}
+
+	// HTTP/3 SETTINGS, GOAWAY, DATA, HEADERS + rejection of HTTP/2 reserved frames (0x02, 0x06, 0x08, 0x09)
+	let h3Buf: List[U8] = []
+	t.Assert(EncodeH3Frame(h3Buf, .Settings(H3Settings.Default())).IsOk())
+	t.Assert(EncodeH3Frame(h3Buf, .GoAway(8u64)).IsOk())
+	let f1 = match DecodeH3Frame(h3Buf.AsSlice(), 0) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let f2 = match DecodeH3Frame(h3Buf.AsSlice(), f1.1) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match f2.0 {
+		.GoAway(sid) => t.Equal(sid, 8u64)
+		_ => t.Fail("expected GOAWAY")
+	}
+	let h2Priority: Array[U8, 2] = [0x02u8, 0x00u8]
+	let h2Ping: Array[U8, 2] = [0x06u8, 0x00u8]
+	t.Assert(DecodeH3Frame(h2Priority.AsSlice(), 0).IsErr())
+	t.Assert(DecodeH3Frame(h2Ping.AsSlice(), 0).IsErr())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestLiveUdpLoopbackHttp3ServerAndClient(t: ^testing.Test) {
+	let srvSeed = MakeSeed32(77u8)
+	var srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(88u8))
+	srvCfg.requireRetry = true
+
+	let srv = match H3Server.Bind("127.0.0.1:0", srvCfg, (req: H3Request) => {
+		if req.path == "/echo" {
+			return H3Response.Text(200, "echo:" + BytesToString(req.body.AsSlice()))
+		}
+		H3Response.Json(200, #"{"protocol":"HTTP/3","quic":"v1","path":""# + req.path + "\"}")
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("H3Server.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	defer srv.Shutdown()
+	srv.StartBackground()
+
+	let addr = "127.0.0.1:" + (srv.Port() as I64).ToString()
+	var cliCfg = QuicConfig.DefaultClient("localhost")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	let cli = match H3Client.Connect(addr, cliCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("H3Client.Connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+
+	let r1 = match cli.Request(H3Request.Get("localhost", "/healthz"), 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("H3 GET failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(r1.status, 200)
+	t.Equal(BytesToString(r1.body.AsSlice()), #"{"protocol":"HTTP/3","quic":"v1","path":"/healthz"}"#)
+
+	let r2 = match cli.Request(H3Request.Post("localhost", "/echo", "text/plain", "hello-quic-v1".Bytes()), 3000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("H3 POST failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(r2.status, 200)
+	t.Equal(BytesToString(r2.body.AsSlice()), "echo:hello-quic-v1")
+}
+
+@Test
+pub fun TestAdversarialFramesFlowControlAndResetStopSending(t: ^testing.Test) {
+	// 1. ACK range underflow rejected
+	let badAck: Array[U8, 5] = [0x02u8, 0x05u8, 0x00u8, 0x00u8, 0x0Au8]
+	t.Assert(DecodeFrames(badAck.AsSlice()).IsErr())
+
+	// 2. Oversized stream ID & stream flow control enforced fail-closed
+	let srvSeed = MakeSeed32(61u8)
+	let srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(62u8))
+	var cliCfg = QuicConfig.DefaultClient("adv.local")
+	cliCfg.initialMaxStreamData = 64u64
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = match QuicConnection.NewClient("10.1.0.1:443", cliCfg, 601u64) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var srv = match QuicConnection.NewServer("10.1.0.2:40000", srvCfg, 602u64) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cliTr = MemoryLossyTransport.New("10.1.0.2:40000", 0, 0, 11u64)
+	var srvTr = MemoryLossyTransport.New("10.1.0.1:443", 0, 0, 12u64)
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 8, 1000).IsOk())
+	t.Assert(cli.IsEstablished() && srv.IsEstablished())
+
+	t.Assert(cli.StreamWrite(MAX_STREAM_ID + 1u64, "x".Bytes(), true).IsErr())
+
+	let sid = match cli.OpenStream(true) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let over70 = List[U8].WithCapacity(70)
+	var k: I64 = 0
+	for k < 70 {
+		over70.Push(0x41u8)
+		k += 1
+	}
+	t.Assert(cli.StreamWrite(sid, over70.AsSlice(), false).IsErr())
+
+	// 3. RESET_STREAM and STOP_SENDING roundtrip
+	t.Assert(cli.ResetStream(sid, 0x42u64).IsOk())
+	t.Assert(srv.StopSending(sid, 0x99u64).IsOk())
+	t.Assert(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 4, 1500).IsOk())
+	let sidx = srv.FindStreamIndex(sid)
+	t.Assert(sidx >= 0)
+	t.Assert(srv.streams[sidx].recvResetCode == .Some(0x42u64))
+}

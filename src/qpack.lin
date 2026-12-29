@@ -1,0 +1,465 @@
+//! RFC 9204 QPACK Header Compression with full 99-entry Static Table and bounded Dynamic Table.
+
+/// Single HTTP header `(name, value)` pair.
+pub struct QpackHeader {
+	pub name: String
+	pub value: String
+}
+
+/// Number of static entries defined by RFC 9204 Appendix A.
+pub const QPACK_STATIC_TABLE_LEN: I64 = 99
+
+/// Maximum header fields allowed in a single decoded QPACK block (anti-DoS bound).
+pub const QPACK_MAX_HEADERS: I64 = 128
+
+/// Maximum single header name or value length in bytes.
+pub const QPACK_MAX_FIELD_BYTES: I64 = 16384
+
+/// RFC 9204 Appendix A complete 99-entry QPACK Static Table (indices `0..98`).
+pub fun QpackStaticEntry(index: I64) -> ?QpackHeader {
+	match index {
+		0 => .Some(QpackHeader{ name: ":authority"; value: "" })
+		1 => .Some(QpackHeader{ name: ":path"; value: "/" })
+		2 => .Some(QpackHeader{ name: "age"; value: "0" })
+		3 => .Some(QpackHeader{ name: "content-disposition"; value: "" })
+		4 => .Some(QpackHeader{ name: "content-length"; value: "0" })
+		5 => .Some(QpackHeader{ name: "cookie"; value: "" })
+		6 => .Some(QpackHeader{ name: "date"; value: "" })
+		7 => .Some(QpackHeader{ name: "etag"; value: "" })
+		8 => .Some(QpackHeader{ name: "if-modified-since"; value: "" })
+		9 => .Some(QpackHeader{ name: "if-none-match"; value: "" })
+		10 => .Some(QpackHeader{ name: "last-modified"; value: "" })
+		11 => .Some(QpackHeader{ name: "link"; value: "" })
+		12 => .Some(QpackHeader{ name: "location"; value: "" })
+		13 => .Some(QpackHeader{ name: "referer"; value: "" })
+		14 => .Some(QpackHeader{ name: "set-cookie"; value: "" })
+		15 => .Some(QpackHeader{ name: ":method"; value: "CONNECT" })
+		16 => .Some(QpackHeader{ name: ":method"; value: "DELETE" })
+		17 => .Some(QpackHeader{ name: ":method"; value: "GET" })
+		18 => .Some(QpackHeader{ name: ":method"; value: "HEAD" })
+		19 => .Some(QpackHeader{ name: ":method"; value: "OPTIONS" })
+		20 => .Some(QpackHeader{ name: ":method"; value: "POST" })
+		21 => .Some(QpackHeader{ name: ":method"; value: "PUT" })
+		22 => .Some(QpackHeader{ name: ":scheme"; value: "http" })
+		23 => .Some(QpackHeader{ name: ":scheme"; value: "https" })
+		24 => .Some(QpackHeader{ name: ":status"; value: "103" })
+		25 => .Some(QpackHeader{ name: ":status"; value: "200" })
+		26 => .Some(QpackHeader{ name: ":status"; value: "304" })
+		27 => .Some(QpackHeader{ name: ":status"; value: "404" })
+		28 => .Some(QpackHeader{ name: ":status"; value: "503" })
+		29 => .Some(QpackHeader{ name: "accept"; value: "*/*" })
+		30 => .Some(QpackHeader{ name: "accept"; value: "application/dns-message" })
+		31 => .Some(QpackHeader{ name: "accept-encoding"; value: "gzip, deflate, br" })
+		32 => .Some(QpackHeader{ name: "accept-ranges"; value: "bytes" })
+		33 => .Some(QpackHeader{ name: "access-control-allow-headers"; value: "cache-control" })
+		34 => .Some(QpackHeader{ name: "access-control-allow-headers"; value: "content-type" })
+		35 => .Some(QpackHeader{ name: "access-control-allow-origin"; value: "*" })
+		36 => .Some(QpackHeader{ name: "cache-control"; value: "max-age=0" })
+		37 => .Some(QpackHeader{ name: "cache-control"; value: "max-age=2592000" })
+		38 => .Some(QpackHeader{ name: "cache-control"; value: "max-age=604800" })
+		39 => .Some(QpackHeader{ name: "cache-control"; value: "no-cache" })
+		40 => .Some(QpackHeader{ name: "cache-control"; value: "no-store" })
+		41 => .Some(QpackHeader{ name: "cache-control"; value: "public, max-age=31536000" })
+		42 => .Some(QpackHeader{ name: "content-encoding"; value: "br" })
+		43 => .Some(QpackHeader{ name: "content-encoding"; value: "gzip" })
+		44 => .Some(QpackHeader{ name: "content-type"; value: "application/dns-message" })
+		45 => .Some(QpackHeader{ name: "content-type"; value: "application/javascript" })
+		46 => .Some(QpackHeader{ name: "content-type"; value: "application/json" })
+		47 => .Some(QpackHeader{ name: "content-type"; value: "application/x-www-form-urlencoded" })
+		48 => .Some(QpackHeader{ name: "content-type"; value: "image/gif" })
+		49 => .Some(QpackHeader{ name: "content-type"; value: "image/jpeg" })
+		50 => .Some(QpackHeader{ name: "content-type"; value: "image/png" })
+		51 => .Some(QpackHeader{ name: "content-type"; value: "text/css" })
+		52 => .Some(QpackHeader{ name: "content-type"; value: "text/html; charset=utf-8" })
+		53 => .Some(QpackHeader{ name: "content-type"; value: "text/plain" })
+		54 => .Some(QpackHeader{ name: "content-type"; value: "text/plain;charset=utf-8" })
+		55 => .Some(QpackHeader{ name: "range"; value: "bytes=0-" })
+		56 => .Some(QpackHeader{ name: "strict-transport-security"; value: "max-age=31536000" })
+		57 => .Some(QpackHeader{
+			name: "strict-transport-security"
+			value: "max-age=31536000; includesubdomains"
+		})
+		58 => .Some(QpackHeader{
+			name: "strict-transport-security"
+			value: "max-age=31536000; includesubdomains; preload"
+		})
+		59 => .Some(QpackHeader{ name: "vary"; value: "accept-encoding" })
+		60 => .Some(QpackHeader{ name: "vary"; value: "origin" })
+		61 => .Some(QpackHeader{ name: "x-content-type-options"; value: "nosniff" })
+		62 => .Some(QpackHeader{ name: "x-xss-protection"; value: "1; mode=block" })
+		63 => .Some(QpackHeader{ name: ":status"; value: "100" })
+		64 => .Some(QpackHeader{ name: ":status"; value: "204" })
+		65 => .Some(QpackHeader{ name: ":status"; value: "206" })
+		66 => .Some(QpackHeader{ name: ":status"; value: "302" })
+		67 => .Some(QpackHeader{ name: ":status"; value: "400" })
+		68 => .Some(QpackHeader{ name: ":status"; value: "403" })
+		69 => .Some(QpackHeader{ name: ":status"; value: "421" })
+		70 => .Some(QpackHeader{ name: ":status"; value: "425" })
+		71 => .Some(QpackHeader{ name: ":status"; value: "500" })
+		72 => .Some(QpackHeader{ name: "accept-language"; value: "" })
+		73 => .Some(QpackHeader{ name: "access-control-allow-credentials"; value: "FALSE" })
+		74 => .Some(QpackHeader{ name: "access-control-allow-credentials"; value: "TRUE" })
+		75 => .Some(QpackHeader{ name: "access-control-allow-headers"; value: "*" })
+		76 => .Some(QpackHeader{ name: "access-control-allow-methods"; value: "get" })
+		77 => .Some(QpackHeader{ name: "access-control-allow-methods"; value: "get, post, options" })
+		78 => .Some(QpackHeader{ name: "access-control-allow-methods"; value: "options" })
+		79 => .Some(QpackHeader{ name: "access-control-expose-headers"; value: "content-length" })
+		80 => .Some(QpackHeader{ name: "access-control-request-headers"; value: "content-type" })
+		81 => .Some(QpackHeader{ name: "access-control-request-method"; value: "get" })
+		82 => .Some(QpackHeader{ name: "access-control-request-method"; value: "post" })
+		83 => .Some(QpackHeader{ name: "alt-svc"; value: "clear" })
+		84 => .Some(QpackHeader{ name: "authorization"; value: "" })
+		85 => .Some(QpackHeader{
+			name: "content-security-policy"
+			value: "script-src 'none'; object-src 'none'; base-uri 'none'"
+		})
+		86 => .Some(QpackHeader{ name: "early-data"; value: "1" })
+		87 => .Some(QpackHeader{ name: "expect-ct"; value: "" })
+		88 => .Some(QpackHeader{ name: "forwarded"; value: "" })
+		89 => .Some(QpackHeader{ name: "if-range"; value: "" })
+		90 => .Some(QpackHeader{ name: "origin"; value: "" })
+		91 => .Some(QpackHeader{ name: "purpose"; value: "prefetch" })
+		92 => .Some(QpackHeader{ name: "server"; value: "" })
+		93 => .Some(QpackHeader{ name: "timing-allow-origin"; value: "*" })
+		94 => .Some(QpackHeader{ name: "upgrade-insecure-requests"; value: "1" })
+		95 => .Some(QpackHeader{ name: "user-agent"; value: "" })
+		96 => .Some(QpackHeader{ name: "x-forwarded-for"; value: "" })
+		97 => .Some(QpackHeader{ name: "x-frame-options"; value: "deny" })
+		98 => .Some(QpackHeader{ name: "x-frame-options"; value: "sameorigin" })
+		_ => .None
+	}
+}
+
+/// Finds an exact `(name, value)` match or a name-only match in the 99-entry QPACK static table.
+/// Returns `(exactIdx, nameOnlyIdx)` where `-1` indicates no match.
+pub fun FindQpackStatic(name: String, value: String) -> struct(I64, I64) {
+	var nameIdx: I64 = -1
+	var i: I64 = 0
+	for i < QPACK_STATIC_TABLE_LEN {
+		if let .Some(e) = QpackStaticEntry(i) {
+			if e.name == name {
+				if e.value == value {
+					return .(i, i)
+				}
+				if nameIdx < 0 {
+					nameIdx = i
+				}
+			}
+		}
+		i += 1
+	}
+	.(-1, nameIdx)
+}
+
+/// RFC 9204 §3.2 FIFO QPACK Dynamic Table with strict byte-size eviction (`name.Len() + value.Len() + 32`).
+pub struct QpackDynamicTable {
+	pub capacity: I64
+	pub currentBytes: I64
+	pub insertCount: I64
+	pub droppedCount: I64
+	entries: List[QpackHeader]
+}
+
+def QpackDynamicTable {
+	pub fun New(capacity: I64) -> QpackDynamicTable {
+		let cap = if capacity < 0 { 0 } else { capacity }
+		QpackDynamicTable{
+			capacity: cap
+			currentBytes: 0
+			insertCount: 0
+			droppedCount: 0
+			entries: []
+		}
+	}
+
+	pub fun EntrySize(name: String, value: String) -> I64 {
+		name.Len() + value.Len() + 32
+	}
+
+	/// Inserts a new `(name, value)` pair, evicting oldest FIFO entries if needed.
+	/// Returns the assigned absolute index (`>= 0`) or error if entry exceeds table capacity.
+	pub fun Insert(var self, name: String, value: String) -> I64 ! QuicError {
+		let sz = QpackDynamicTable.EntrySize(name, value)
+		if sz > self.capacity {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK entry exceeds dynamic table capacity"))
+		}
+		for self.currentBytes + sz > self.capacity && self.entries.Len() > 0 {
+			let oldest = self.entries[0]
+			self.currentBytes -= QpackDynamicTable.EntrySize(oldest.name, oldest.value)
+			let next: List[QpackHeader] = []
+			var k: I64 = 1
+			for k < self.entries.Len() {
+				next.Push(self.entries[k])
+				k += 1
+			}
+			self.entries = next
+			self.droppedCount += 1
+		}
+		let absIdx = self.insertCount
+		self.entries.Push(QpackHeader{ name: name; value: value })
+		self.currentBytes += sz
+		self.insertCount += 1
+		.Ok(absIdx)
+	}
+
+	/// Looks up an entry by absolute index.
+	pub fun GetAbsolute(self, absIdx: I64) -> ?QpackHeader {
+		if absIdx < self.droppedCount || absIdx >= self.insertCount {
+			return .None
+		}
+		let pos = absIdx - self.droppedCount
+		if pos < 0 || pos >= self.entries.Len() {
+			return .None
+		}
+		.Some(self.entries[pos])
+	}
+
+	/// Looks up an entry by relative index from `base` (`absIdx = base - relIdx - 1`, RFC 9204 §3.2.5).
+	pub fun GetRelative(self, base: I64, relIdx: I64) -> ?QpackHeader {
+		if relIdx < 0 {
+			return .None
+		}
+		self.GetAbsolute(base - relIdx - 1)
+	}
+
+	/// Searches the active dynamic table for an exact `(name, value)` match, returning its absolute index or `-1`.
+	pub fun FindExact(self, name: String, value: String) -> I64 {
+		var i = self.entries.Len() - 1
+		for i >= 0 {
+			let e = self.entries[i]
+			if e.name == name && e.value == value {
+				return self.droppedCount + i
+			}
+			i -= 1
+		}
+		-1
+	}
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+}
+
+/// Encodes an RFC 7541 §5.1 / RFC 9204 §4.1.1 prefix integer (`prefixBits` in `1..8`).
+pub fun AppendPrefixInt(dst: List[U8], firstMask: U8, prefixBits: I64, val: I64) {
+	let maxPrefix = (1 << prefixBits) - 1
+	if val < maxPrefix {
+		dst.Push(firstMask | (val as U8))
+		return
+	}
+	dst.Push(firstMask | (maxPrefix as U8))
+	var rem = val - maxPrefix
+	for rem >= 128 {
+		dst.Push(((rem & 0x7F) | 0x80) as U8)
+		rem = rem >> 7
+	}
+	dst.Push(rem as U8)
+}
+
+/// Decodes an RFC 7541 §5.1 prefix integer starting at `buf[off]`.
+pub fun DecodePrefixInt(buf: Slice[U8], off: I64, prefixBits: I64) -> struct(I64, I64) ! QuicError {
+	if off < 0 || off >= buf.Len() {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated QPACK prefix integer"))
+	}
+	let maxPrefix = (1 << prefixBits) - 1
+	var val = (buf[off] as I64) & maxPrefix
+	var pos = off + 1
+	if val < maxPrefix {
+		return .Ok(.(val, pos))
+	}
+	var shift: I64 = 0
+	for true {
+		if pos >= buf.Len() || shift > 56 {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated or overflowed QPACK integer"))
+		}
+		let b = buf[pos] as I64
+		pos += 1
+		val += (b & 0x7F) << shift
+		if (b & 0x80) == 0 {
+			break
+		}
+		shift += 7
+	}
+	.Ok(.(val, pos))
+}
+
+/// Encodes a list of HTTP/3 headers into a QPACK field section (RFC 9204 §4.5),
+/// utilizing both the 99-entry static table and the provided dynamic table.
+pub fun QpackEncodeHeaders(headers: List[QpackHeader], dynTable: QpackDynamicTable) -> List[U8] ! QuicError {
+	let body = List[U8].WithCapacity(headers.Len() * 24)
+	var maxAbsUsed: I64 = -1
+	let base = dynTable.insertCount
+
+	var i: I64 = 0
+	for i < headers.Len() {
+		let h = headers[i]
+		let st = FindQpackStatic(h.name, h.value)
+		if st.0 >= 0 {
+			// Indexed Field Line, Static (1 1 T=1 + 6-bit index)
+			AppendPrefixInt(body, 0xC0u8, 6, st.0)
+		} else {
+			let dynAbs = dynTable.FindExact(h.name, h.value)
+			if dynAbs >= 0 && dynAbs < base {
+				// Indexed Field Line, Dynamic (1 0 T=0 + 6-bit relative index)
+				let relIdx = base - dynAbs - 1
+				AppendPrefixInt(body, 0x80u8, 6, relIdx)
+				if dynAbs > maxAbsUsed {
+					maxAbsUsed = dynAbs
+				}
+			} else if st.1 >= 0 {
+				// Literal Field Line With Name Reference, Static (0 1 N=0 T=1 + 4-bit index)
+				AppendPrefixInt(body, 0x50u8, 4, st.1)
+				let vb = h.value.Bytes()
+				AppendPrefixInt(body, 0x00u8, 7, vb.Len())
+				body.AppendSlice(vb)
+			} else {
+				// Literal Field Line With Literal Name (0 0 1 N=0 H=0 + 3-bit name len)
+				let nb = h.name.Bytes()
+				let vb = h.value.Bytes()
+				AppendPrefixInt(body, 0x20u8, 3, nb.Len())
+				body.AppendSlice(nb)
+				AppendPrefixInt(body, 0x00u8, 7, vb.Len())
+				body.AppendSlice(vb)
+			}
+		}
+		i += 1
+	}
+
+	// RFC 9204 §4.5.1 Field Section Prefix: Required Insert Count + Sign/Delta Base
+	let out = List[U8].WithCapacity(body.Len() + 8)
+	let reqInsertCount = if maxAbsUsed >= 0 { maxAbsUsed + 1 } else { 0 }
+	if reqInsertCount == 0 {
+		out.Push(0x00u8)
+		out.Push(0x00u8)
+	} else {
+		let maxEntries = if dynTable.capacity >= 32 {
+			dynTable.capacity / 32
+		} else {
+			1
+		}
+		let encRic = reqInsertCount % (2 * maxEntries) + 1
+		AppendPrefixInt(out, 0x00u8, 8, encRic)
+		if base >= reqInsertCount {
+			AppendPrefixInt(out, 0x00u8, 7, base - reqInsertCount)
+		} else {
+			AppendPrefixInt(out, 0x80u8, 7, reqInsertCount - base - 1)
+		}
+	}
+	out.AppendSlice(body.AsSlice())
+	.Ok(out)
+}
+
+/// Decodes a QPACK field section (RFC 9204 §4.5) using the 99-entry static table and `dynTable`.
+pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[QpackHeader] ! QuicError {
+	if raw.Len() < 2 {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated QPACK header prefix"))
+	}
+	let ricDec = try DecodePrefixInt(raw, 0, 8)
+	let encRic = ricDec.0
+	var off = ricDec.1
+	if off >= raw.Len() {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "missing QPACK delta base"))
+	}
+	let signBit = (raw[off] & 0x80u8) != 0u8
+	let dbDec = try DecodePrefixInt(raw, off, 7)
+	let deltaBase = dbDec.0
+	off = dbDec.1
+
+	var reqInsertCount: I64 = 0
+	if encRic > 0 {
+		if dynTable.capacity < 32 {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "dynamic table disabled but RIC > 0"))
+		}
+		let maxEntries = dynTable.capacity / 32
+		let fullRange = 2 * maxEntries
+		let maxValue = dynTable.insertCount + maxEntries
+		let maxWrapped = maxValue / fullRange * fullRange
+		reqInsertCount = maxWrapped + encRic - 1
+		if reqInsertCount > maxValue {
+			if reqInsertCount <= fullRange {
+				return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK RIC wrap"))
+			}
+			reqInsertCount -= fullRange
+		}
+		if reqInsertCount == 0 || reqInsertCount > dynTable.insertCount {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK RIC exceeds known inserts"))
+		}
+	}
+	let base = if !signBit {
+		reqInsertCount + deltaBase
+	} else {
+		reqInsertCount - deltaBase - 1
+	}
+
+	let headers: List[QpackHeader] = []
+	for off < raw.Len() {
+		if headers.Len() >= QPACK_MAX_HEADERS {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK header count limit exceeded"))
+		}
+		let b = raw[off]
+		if (b & 0x80u8) != 0u8 {
+			// Indexed Field Line
+			let isStatic = (b & 0x40u8) != 0u8
+			let idxDec = try DecodePrefixInt(raw, off, 6)
+			off = idxDec.1
+			if isStatic {
+				match QpackStaticEntry(idxDec.0) {
+					.Some(h) => headers.Push(h)
+					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static index"))
+				}
+			} else {
+				match dynTable.GetRelative(base, idxDec.0) {
+					.Some(h) => headers.Push(h)
+					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic index"))
+				}
+			}
+		} else if (b & 0x40u8) != 0u8 {
+			// Literal Field Line With Name Reference
+			let isStatic = (b & 0x10u8) != 0u8
+			let idxDec = try DecodePrefixInt(raw, off, 4)
+			off = idxDec.1
+			let name = if isStatic {
+				match QpackStaticEntry(idxDec.0) {
+					.Some(h) => h.name
+					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static name ref"))
+				}
+			} else {
+				match dynTable.GetRelative(base, idxDec.0) {
+					.Some(h) => h.name
+					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic name ref"))
+				}
+			}
+			let valRes = try DecodeQpackString(raw, off, 7)
+			off = valRes.1
+			headers.Push(QpackHeader{ name: name; value: valRes.0 })
+		} else if (b & 0x20u8) != 0u8 {
+			// Literal Field Line With Literal Name
+			let nameRes = try DecodeQpackString(raw, off, 3)
+			off = nameRes.1
+			let valRes = try DecodeQpackString(raw, off, 7)
+			off = valRes.1
+			headers.Push(QpackHeader{ name: nameRes.0; value: valRes.0 })
+		} else {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "unsupported QPACK field line pattern"))
+		}
+	}
+	.Ok(headers)
+}
+
+fun DecodeQpackString(raw: Slice[U8], off: I64, prefixBits: I64) -> struct(String, I64) ! QuicError {
+	if off >= raw.Len() {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated QPACK string"))
+	}
+	let huffmanBit = if prefixBits == 7 { 0x80u8 } else { 0x08u8 }
+	if (raw[off] & huffmanBit) != 0u8 {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "Huffman QPACK strings not enabled in v0.1"))
+	}
+	let lenDec = try DecodePrefixInt(raw, off, prefixBits)
+	let slen = lenDec.0
+	let start = lenDec.1
+	if slen < 0 || slen > QPACK_MAX_FIELD_BYTES || start + slen > raw.Len() {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK string length out of bounds"))
+	}
+	let s = BytesToString(raw[start..start + slen])
+	.Ok(.(s, start + slen))
+}

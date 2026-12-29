@@ -1,0 +1,573 @@
+//! RFC 9001 QUIC v1 Packet Protection, Header Protection (AES-ECB & ChaCha20),
+//! HKDF-Expand-Label Initial/Handshake/1-RTT Key Derivation, and Retry Token / Integrity Tag.
+
+import std.crypto
+import tls
+
+/// QUIC v1 version identifier (`0x00000001`, RFC 9000 §15).
+pub const QUIC_VERSION_1: U32 = 0x00000001u32
+
+/// AEAD authentication tag length for all QUIC v1 cipher suites (16 bytes).
+pub const QUIC_AEAD_TAG_LEN: I64 = 16
+
+/// RFC 9001 §5.2 QUIC v1 Initial salt (`0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a`).
+pub fun QuicV1InitialSalt() -> List[U8] {
+	[
+		0x38u8, 0x76u8, 0x2Cu8, 0xF7u8, 0xF5u8, 0x59u8, 0x34u8, 0xB3u8, 0x4Du8, 0x17u8, 0x9Au8,
+		0xE6u8, 0xA4u8, 0xC8u8, 0x0Cu8, 0xADu8, 0xCCu8, 0xBBu8, 0x7Fu8, 0x0Au8,
+	]
+}
+
+/// RFC 9001 §5.8 QUIC v1 Retry Integrity Tag fixed AES-128-GCM key.
+pub fun QuicV1RetryKey() -> List[U8] {
+	[
+		0xBEu8, 0x0Cu8, 0x69u8, 0x0Bu8, 0x9Fu8, 0x66u8, 0x57u8, 0x5Au8, 0x1Du8, 0x76u8, 0x6Bu8,
+		0x54u8, 0xE3u8, 0x68u8, 0xC8u8, 0x4Eu8,
+	]
+}
+
+/// RFC 9001 §5.8 QUIC v1 Retry Integrity Tag fixed 12-byte nonce.
+pub fun QuicV1RetryNonce() -> List[U8] {
+	[0x46u8, 0x15u8, 0x99u8, 0xD3u8, 0x5Du8, 0x63u8, 0x2Bu8, 0xF2u8, 0x23u8, 0x98u8, 0x25u8, 0xBBu8]
+}
+
+/// Supported QUIC v1 AEAD + Header Protection cipher suites (RFC 9001 §5).
+pub enum QuicCipherSuite {
+	Aes128GcmSha256
+	Aes256GcmSha384
+	ChaCha20Poly1305Sha256
+}
+
+def QuicCipherSuite: Eq {
+	pub fun Eq(self, other: QuicCipherSuite) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+def QuicCipherSuite {
+	pub fun KeyLen(self) -> I64 {
+		match self {
+			.Aes128GcmSha256 => 16
+			.Aes256GcmSha384 => 32
+			.ChaCha20Poly1305Sha256 => 32
+		}
+	}
+
+	pub fun HashAlg(self) -> tls.HashAlg {
+		match self {
+			.Aes256GcmSha384 => .Sha384
+			_ => .Sha256
+		}
+	}
+}
+
+/// Derived QUIC packet protection keys for one direction and encryption level.
+pub struct QuicPacketKeys {
+	pub suite: QuicCipherSuite
+	pub secret: List[U8]
+	pub key: List[U8]
+	pub iv: List[U8]
+	pub hp: List[U8]
+	aesGcm: ?crypto.AesGcm
+	chacha: ?crypto.ChaCha20Poly1305
+	hpRoundKeys: Array[U8, 240]
+	hpNr: I64
+}
+
+/// Derives `quic key`, `quic iv`, and `quic hp` from `secret` using RFC 9001 §5.1 `HKDF-Expand-Label`.
+pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacketKeys ! QuicError {
+	let alg = suite.HashAlg()
+	let klen = suite.KeyLen()
+	let emptyCtx: List[U8] = []
+	let key = match tls.HkdfExpandLabel(alg, secret, "quic key", emptyCtx, klen) {
+		.Ok(v) => v
+		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+	}
+	let iv = match tls.HkdfExpandLabel(alg, secret, "quic iv", emptyCtx, 12) {
+		.Ok(v) => v
+		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+	}
+	let hp = match tls.HkdfExpandLabel(alg, secret, "quic hp", emptyCtx, klen) {
+		.Ok(v) => v
+		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+	}
+	var aesOpt: ?crypto.AesGcm = .None
+	var ccOpt: ?crypto.ChaCha20Poly1305 = .None
+	var hpRk: Array[U8, 240] = Array.Zero()
+	var hpNr: I64 = 0
+	match suite {
+		.Aes128GcmSha256 => {
+			let g = match crypto.AesGcm.New128(key.AsSlice()) {
+				.Ok(c) => c
+				.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+			}
+			aesOpt = .Some(g)
+			let sched = ExpandAesKeyHp(hp.AsSlice())
+			hpRk = sched.0
+			hpNr = sched.1
+		}
+		.Aes256GcmSha384 => {
+			let g = match crypto.AesGcm.New256(key.AsSlice()) {
+				.Ok(c) => c
+				.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+			}
+			aesOpt = .Some(g)
+			let sched = ExpandAesKeyHp(hp.AsSlice())
+			hpRk = sched.0
+			hpNr = sched.1
+		}
+		.ChaCha20Poly1305Sha256 => {
+			let c = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
+				.Ok(v) => v
+				.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+			}
+			ccOpt = .Some(c)
+		}
+	}
+	.Ok(QuicPacketKeys{
+		suite: suite
+		secret: secret
+		key: key
+		iv: iv
+		hp: hp
+		aesGcm: aesOpt
+		chacha: ccOpt
+		hpRoundKeys: hpRk
+		hpNr: hpNr
+	})
+}
+
+/// Pair of client and server `QuicPacketKeys` derived from a connection's Initial DCID (RFC 9001 §5.2).
+pub struct InitialKeyPair {
+	pub initialSecret: List[U8]
+	pub clientKeys: QuicPacketKeys
+	pub serverKeys: QuicPacketKeys
+}
+
+/// Derives RFC 9001 §5.2 QUIC v1 Initial client and server packet protection keys from `dcid`.
+pub fun DeriveInitialKeyPair(dcid: Slice[U8]) -> InitialKeyPair ! QuicError {
+	let dcidList = List[U8].WithCapacity(dcid.Len())
+	dcidList.AppendSlice(dcid)
+	let initialSecret = tls.HkdfExtract(.Sha256, QuicV1InitialSalt(), dcidList)
+	let emptyCtx: List[U8] = []
+	let clientSec = match tls.HkdfExpandLabel(.Sha256, initialSecret, "client in", emptyCtx, 32) {
+		.Ok(v) => v
+		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+	}
+	let serverSec = match tls.HkdfExpandLabel(.Sha256, initialSecret, "server in", emptyCtx, 32) {
+		.Ok(v) => v
+		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+	}
+	let ck = try DerivePacketKeys(.Aes128GcmSha256, clientSec)
+	let sk = try DerivePacketKeys(.Aes128GcmSha256, serverSec)
+	.Ok(InitialKeyPair{ initialSecret: initialSecret; clientKeys: ck; serverKeys: sk })
+}
+
+def QuicPacketKeys {
+	/// Derives the next 1-RTT key generation using RFC 9001 §6 `quic ku` label.
+	pub fun NextGeneration(self) -> QuicPacketKeys ! QuicError {
+		let alg = self.suite.HashAlg()
+		let emptyCtx: List[U8] = []
+		let nextSec = match tls.HkdfExpandLabel(alg, self.secret, "quic ku", emptyCtx, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_KEY_UPDATE_ERROR, e))
+		}
+		DerivePacketKeys(self.suite, nextSec)
+	}
+
+	/// Computes the 12-byte AEAD nonce `iv XOR left_pad(pn, 12)` (RFC 9001 §5.3).
+	pub fun ComputeNonce(self, pn: U64) -> Array[U8, 12] {
+		var nonce: Array[U8, 12] = Array.Zero()
+		var i: I64 = 0
+		for i < 12 {
+			nonce[i] = self.iv[i]
+			i += 1
+		}
+		nonce[4] ^= ((pn >> 56u64) & 0xFFu64) as U8
+		nonce[5] ^= ((pn >> 48u64) & 0xFFu64) as U8
+		nonce[6] ^= ((pn >> 40u64) & 0xFFu64) as U8
+		nonce[7] ^= ((pn >> 32u64) & 0xFFu64) as U8
+		nonce[8] ^= ((pn >> 24u64) & 0xFFu64) as U8
+		nonce[9] ^= ((pn >> 16u64) & 0xFFu64) as U8
+		nonce[10] ^= ((pn >> 8u64) & 0xFFu64) as U8
+		nonce[11] ^= (pn & 0xFFu64) as U8
+		nonce
+	}
+
+	/// Computes the 5-byte RFC 9001 §5.4 header protection mask from a 16-byte ciphertext `sample`.
+	pub fun ComputeHeaderMask(self, sample: Slice[U8]) -> Array[U8, 5] ! QuicError {
+		if sample.Len() < 16 {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "header protection sample must be 16 bytes"))
+		}
+		match self.suite {
+			.ChaCha20Poly1305Sha256 => .Ok(ComputeChaCha20HpMask(self.hp.AsSlice(), sample))
+			_ => .Ok(EncryptAesBlockHpMask(self.hpRoundKeys, self.hpNr, sample))
+		}
+	}
+
+	/// Seals `plaintext` with `aad` and packet number `pn`, appending `ciphertext || 16-byte tag` into `dst`.
+	pub fun SealInto(self, dst: List[U8], pn: U64, plaintext: Slice[U8], aad: Slice[U8]) -> Unit ! QuicError {
+		let nonce = self.ComputeNonce(pn)
+		match self.suite {
+			.ChaCha20Poly1305Sha256 => match self.chacha {
+				.Some(c) => match c.SealInto(dst, nonce.AsSlice(), plaintext, aad) {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing chacha20 cipher"))
+			}
+			_ => match self.aesGcm {
+				.Some(g) => match g.SealInto(dst, nonce.AsSlice(), plaintext, aad) {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing aes-gcm cipher"))
+			}
+		}
+	}
+
+	/// Authenticates and decrypts `ciphertextWithTag` with `aad` and packet number `pn` into `dst`.
+	pub fun OpenInto(self, dst: List[U8], pn: U64, ciphertextWithTag: Slice[U8], aad: Slice[U8]) -> Unit ! QuicError {
+		let nonce = self.ComputeNonce(pn)
+		match self.suite {
+			.ChaCha20Poly1305Sha256 => match self.chacha {
+				.Some(c) => match c.OpenInto(dst, nonce.AsSlice(), ciphertextWithTag, aad) {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing chacha20 cipher"))
+			}
+			_ => match self.aesGcm {
+				.Some(g) => match g.OpenInto(dst, nonce.AsSlice(), ciphertextWithTag, aad) {
+					.Ok(_) => .Ok(.())
+					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing aes-gcm cipher"))
+			}
+		}
+	}
+
+	/// Applies RFC 9001 §5.4 header protection in-place on `pkt`:
+	/// `pnOffset` is the byte index of the packet number field and `pnLen` is `1..4`.
+	pub fun ApplyHeaderProtection(self, pkt: List[U8], pnOffset: I64, pnLen: I64) -> Unit ! QuicError {
+		let sampleOff = pnOffset + 4
+		if pnOffset < 1 || pnLen < 1 || pnLen > 4 || sampleOff + 16 > pkt.Len() {
+			return .Err(QuicError.New(.CryptoFailed, ERR_FRAME_ENCODING_ERROR, "packet too short for header protection"))
+		}
+		let mask = try self.ComputeHeaderMask(pkt.AsSlice()[sampleOff..sampleOff + 16])
+		let first = pkt[0]
+		if (first & 0x80u8) != 0u8 {
+			// Long header: lower 4 bits masked
+			pkt[0] = first ^ (mask[0] & 0x0Fu8)
+		} else {
+			// Short header: lower 5 bits masked
+			pkt[0] = first ^ (mask[0] & 0x1Fu8)
+		}
+		var i: I64 = 0
+		for i < pnLen {
+			pkt[pnOffset + i] = pkt[pnOffset + i] ^ mask[1 + i]
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Removes RFC 9001 §5.4 header protection in-place on `pkt`, returning `(pnLen, truncatedPn)`.
+	pub fun RemoveHeaderProtection(self, pkt: List[U8], pnOffset: I64) -> struct(I64, U64) ! QuicError {
+		let sampleOff = pnOffset + 4
+		if pnOffset < 1 || sampleOff + 16 > pkt.Len() {
+			return .Err(QuicError.New(.CryptoFailed, ERR_FRAME_ENCODING_ERROR, "packet too short to remove header protection"))
+		}
+		let mask = try self.ComputeHeaderMask(pkt.AsSlice()[sampleOff..sampleOff + 16])
+		let first = pkt[0]
+		let unmaskedFirst = if (first & 0x80u8) != 0u8 {
+			first ^ (mask[0] & 0x0Fu8)
+		} else {
+			first ^ (mask[0] & 0x1Fu8)
+		}
+		pkt[0] = unmaskedFirst
+		let pnLen = (unmaskedFirst & 0x03u8) as I64 + 1
+		if pnOffset + pnLen > pkt.Len() {
+			return .Err(QuicError.New(.CryptoFailed, ERR_FRAME_ENCODING_ERROR, "truncated packet number after HP removal"))
+		}
+		var truncPn: U64 = 0u64
+		var i: I64 = 0
+		for i < pnLen {
+			let b = pkt[pnOffset + i] ^ mask[1 + i]
+			pkt[pnOffset + i] = b
+			truncPn = (truncPn << 8u64) | (b as U64)
+			i += 1
+		}
+		.Ok(.(pnLen, truncPn))
+	}
+}
+
+/// Computes the 16-byte RFC 9001 §5.8 Retry Integrity Tag over `origDcid` and `retryWithoutTag`.
+pub fun ComputeRetryIntegrityTag(origDcid: Slice[U8], retryWithoutTag: Slice[U8]) -> List[U8] ! QuicError {
+	let pseudo = List[U8].WithCapacity(1 + origDcid.Len() + retryWithoutTag.Len())
+	pseudo.Push(origDcid.Len() as U8)
+	pseudo.AppendSlice(origDcid)
+	pseudo.AppendSlice(retryWithoutTag)
+	let gcm = match crypto.AesGcm.New128(QuicV1RetryKey().AsSlice()) {
+		.Ok(g) => g
+		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+	}
+	let emptyPt: List[U8] = []
+	match gcm.Seal(QuicV1RetryNonce().AsSlice(), emptyPt.AsSlice(), pseudo.AsSlice()) {
+		.Ok(tag) => .Ok(tag)
+		.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+	}
+}
+
+/// Verifies an RFC 9001 §5.8 Retry packet's 16-byte trailing Integrity Tag in constant time.
+pub fun VerifyRetryIntegrityTag(origDcid: Slice[U8], fullRetryPacket: Slice[U8]) -> Bool {
+	if fullRetryPacket.Len() < QUIC_AEAD_TAG_LEN + 8 {
+		return false
+	}
+	let bodyLen = fullRetryPacket.Len() - QUIC_AEAD_TAG_LEN
+	let expected = match ComputeRetryIntegrityTag(origDcid, fullRetryPacket[0..bodyLen]) {
+		.Ok(t) => t
+		.Err(_) => return false
+	}
+	crypto.ConstantTimeEq(expected.AsSlice(), fullRetryPacket[bodyLen..fullRetryPacket.Len()])
+}
+
+/// Stateless HMAC-SHA256 Retry token issuer and verifier (bound to peer address, ODCID, and expiry).
+pub struct RetryTokenCodec {
+	secretKey: Array[U8, 32]
+}
+
+def RetryTokenCodec {
+	pub fun New(secretKey: Array[U8, 32]) -> RetryTokenCodec {
+		RetryTokenCodec{ secretKey: secretKey }
+	}
+
+	/// Issues a compact signed Retry token binding `peerAddr`, `origDcid`, and `issuedAtMs`.
+	pub fun Issue(self, peerAddr: String, origDcid: Slice[U8], issuedAtMs: I64) -> List[U8] {
+		let tok = List[U8].WithCapacity(8 + 1 + origDcid.Len() + 32)
+		var shift = 56
+		for shift >= 0 {
+			tok.Push((((issuedAtMs as U64) >> (shift as U64)) & 0xFFu64) as U8)
+			shift -= 8
+		}
+		tok.Push(origDcid.Len() as U8)
+		tok.AppendSlice(origDcid)
+		let macInput = List[U8].WithCapacity(tok.Len() + peerAddr.Len() + 1)
+		macInput.AppendSlice(tok.AsSlice())
+		macInput.Push(0u8)
+		macInput.AppendSlice(peerAddr.Bytes())
+		let mac = crypto.HmacSha256(self.secretKey.AsSlice(), macInput.AsSlice())
+		tok.AppendSlice(mac.AsSlice())
+		tok
+	}
+
+	/// Verifies `token` against `peerAddr`, `nowMs`, and `ttlMs` in constant time.
+	/// Returns the bound original DCID on success.
+	pub fun Verify(self, token: Slice[U8], peerAddr: String, nowMs: I64, ttlMs: I64) -> List[U8] ! QuicError {
+		if token.Len() < 8 + 1 + 32 {
+			return .Err(QuicError.New(.InvalidToken, ERR_INVALID_TOKEN, "retry token too short"))
+		}
+		var ts: U64 = 0u64
+		var i: I64 = 0
+		for i < 8 {
+			ts = (ts << 8u64) | (token[i] as U64)
+			i += 1
+		}
+		let issuedAt = ts as I64
+		if nowMs < issuedAt - 5000 || nowMs - issuedAt > ttlMs {
+			return .Err(QuicError.New(.InvalidToken, ERR_INVALID_TOKEN, "retry token expired"))
+		}
+		let dcidLen = token[8] as I64
+		if dcidLen > 20 || 9 + dcidLen + 32 != token.Len() {
+			return .Err(QuicError.New(.InvalidToken, ERR_INVALID_TOKEN, "malformed retry token length"))
+		}
+		let payloadEnd = 9 + dcidLen
+		let macInput = List[U8].WithCapacity(payloadEnd + peerAddr.Len() + 1)
+		macInput.AppendSlice(token[0..payloadEnd])
+		macInput.Push(0u8)
+		macInput.AppendSlice(peerAddr.Bytes())
+		let expectedMac = crypto.HmacSha256(self.secretKey.AsSlice(), macInput.AsSlice())
+		if !crypto.ConstantTimeEq(expectedMac.AsSlice(), token[payloadEnd..token.Len()]) {
+			return .Err(QuicError.New(.InvalidToken, ERR_INVALID_TOKEN, "retry token MAC mismatch"))
+		}
+		let origDcid = List[U8].WithCapacity(dcidLen)
+		origDcid.AppendSlice(token[9..payloadEnd])
+		.Ok(origDcid)
+	}
+}
+
+// --- Pure-Lin RFC 9001 §5.4.3 AES-ECB Single-Block Header Protection ---
+
+fun Xtime(a: U8) -> U8 {
+	let hi = (a & 0x80u8) != 0u8
+	let shifted = a << 1u8
+	if hi { shifted ^ 0x1Bu8 } else { shifted }
+}
+
+fun ExpandAesKeyHp(key: Slice[U8]) -> struct(Array[U8, 240], I64) {
+	let klen = key.Len()
+	let nk = if klen == 32 { 8 } else { 4 }
+	let nr = if klen == 32 { 14 } else { 10 }
+	var rk: Array[U8, 240] = Array.Zero()
+	let rcon: Array[U8, 11] = [
+		0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1Bu8, 0x36u8,
+	]
+	var i: I64 = 0
+	for i < klen {
+		rk[i] = key[i]
+		i += 1
+	}
+	let totalWords = 4 * (nr + 1)
+	var w = nk
+	for w < totalWords {
+		var t0 = rk[(w - 1) * 4]
+		var t1 = rk[(w - 1) * 4 + 1]
+		var t2 = rk[(w - 1) * 4 + 2]
+		var t3 = rk[(w - 1) * 4 + 3]
+		if w % nk == 0 {
+			let rot0 = tls.AesSboxByte(t1) ^ rcon[w / nk]
+			let rot1 = tls.AesSboxByte(t2)
+			let rot2 = tls.AesSboxByte(t3)
+			let rot3 = tls.AesSboxByte(t0)
+			t0 = rot0
+			t1 = rot1
+			t2 = rot2
+			t3 = rot3
+		} else if nk > 6 && w % nk == 4 {
+			t0 = tls.AesSboxByte(t0)
+			t1 = tls.AesSboxByte(t1)
+			t2 = tls.AesSboxByte(t2)
+			t3 = tls.AesSboxByte(t3)
+		}
+		rk[w * 4] = rk[(w - nk) * 4] ^ t0
+		rk[w * 4 + 1] = rk[(w - nk) * 4 + 1] ^ t1
+		rk[w * 4 + 2] = rk[(w - nk) * 4 + 2] ^ t2
+		rk[w * 4 + 3] = rk[(w - nk) * 4 + 3] ^ t3
+		w += 1
+	}
+	.(rk, nr)
+}
+
+fun EncryptAesBlockHpMask(rk: Array[U8, 240], nr: I64, sample: Slice[U8]) -> Array[U8, 5] {
+	var st: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		st[i] = sample[i] ^ rk[i]
+		i += 1
+	}
+	var round: I64 = 1
+	for round <= nr {
+		// SubBytes
+		var j: I64 = 0
+		for j < 16 {
+			st[j] = tls.AesSboxByte(st[j])
+			j += 1
+		}
+		// ShiftRows
+		let s1 = st[1]
+		st[1] = st[5]
+		st[5] = st[9]
+		st[9] = st[13]
+		st[13] = s1
+
+		let s2 = st[2]
+		let s6 = st[6]
+		st[2] = st[10]
+		st[6] = st[14]
+		st[10] = s2
+		st[14] = s6
+
+		let s15 = st[15]
+		st[15] = st[11]
+		st[11] = st[7]
+		st[7] = st[3]
+		st[3] = s15
+
+		// MixColumns (except final round)
+		if round < nr {
+			var c: I64 = 0
+			for c < 4 {
+				let off = c * 4
+				let a0 = st[off]
+				let a1 = st[off + 1]
+				let a2 = st[off + 2]
+				let a3 = st[off + 3]
+				let t = a0 ^ a1 ^ a2 ^ a3
+				st[off] = a0 ^ t ^ Xtime(a0 ^ a1)
+				st[off + 1] = a1 ^ t ^ Xtime(a1 ^ a2)
+				st[off + 2] = a2 ^ t ^ Xtime(a2 ^ a3)
+				st[off + 3] = a3 ^ t ^ Xtime(a3 ^ a0)
+				c += 1
+			}
+		}
+		// AddRoundKey
+		let rkOff = round * 16
+		var k: I64 = 0
+		for k < 16 {
+			st[k] ^= rk[rkOff + k]
+			k += 1
+		}
+		round += 1
+	}
+	[st[0], st[1], st[2], st[3], st[4]]
+}
+
+// --- Pure-Lin RFC 9001 §5.4.4 ChaCha20 Header Protection ---
+
+fun Rotl32(v: U32, n: U32) -> U32 {
+	(v << n) | (v >> (32u32 - n))
+}
+
+fun ReadLeU32Slice(b: Slice[U8], off: I64) -> U32 {
+	(b[off] as U32) | ((b[off + 1] as U32) << 8u32) | ((b[off + 2] as U32) << 16u32) | ((b[off + 3] as U32) << 24u32)
+}
+
+fun ChaChaQuarterRound(var s: Array[U32, 16], a: I64, b: I64, c: I64, d: I64) {
+	s[a] = s[a] + s[b]
+	s[d] = Rotl32(s[d] ^ s[a], 16u32)
+	s[c] = s[c] + s[d]
+	s[b] = Rotl32(s[b] ^ s[c], 12u32)
+	s[a] = s[a] + s[b]
+	s[d] = Rotl32(s[d] ^ s[a], 8u32)
+	s[c] = s[c] + s[d]
+	s[b] = Rotl32(s[b] ^ s[c], 7u32)
+}
+
+fun ComputeChaCha20HpMask(hpKey: Slice[U8], sample: Slice[U8]) -> Array[U8, 5] {
+	var init: Array[U32, 16] = Array.Zero()
+	init[0] = 0x61707865u32
+	init[1] = 0x3320646Eu32
+	init[2] = 0x79622D32u32
+	init[3] = 0x6B206574u32
+	var i: I64 = 0
+	for i < 8 {
+		init[4 + i] = ReadLeU32Slice(hpKey, i * 4)
+		i += 1
+	}
+	init[12] = ReadLeU32Slice(sample, 0)
+	init[13] = ReadLeU32Slice(sample, 4)
+	init[14] = ReadLeU32Slice(sample, 8)
+	init[15] = ReadLeU32Slice(sample, 12)
+
+	var w = init
+	var r: I64 = 0
+	for r < 10 {
+		ChaChaQuarterRound(var w, 0, 4, 8, 12)
+		ChaChaQuarterRound(var w, 1, 5, 9, 13)
+		ChaChaQuarterRound(var w, 2, 6, 10, 14)
+		ChaChaQuarterRound(var w, 3, 7, 11, 15)
+		ChaChaQuarterRound(var w, 0, 5, 10, 15)
+		ChaChaQuarterRound(var w, 1, 6, 11, 12)
+		ChaChaQuarterRound(var w, 2, 7, 8, 13)
+		ChaChaQuarterRound(var w, 3, 4, 9, 14)
+		r += 1
+	}
+	let out0 = w[0] + init[0]
+	let out1 = w[1] + init[1]
+	[
+		(out0 & 0xFFu32) as U8,
+		((out0 >> 8u32) & 0xFFu32) as U8,
+		((out0 >> 16u32) & 0xFFu32) as U8,
+		((out0 >> 24u32) & 0xFFu32) as U8,
+		(out1 & 0xFFu32) as U8,
+	]
+}

@@ -1,0 +1,1777 @@
+//! Strict Sans-IO RFC 9000/9001/9002 QUIC v1 Connection State Machine,
+//! Multi-Stream Flow Control, 3x Anti-Amplification + Retry, Connection Migration,
+//! and `QuicUdpTransport` DIP Trait (+ deterministic `MemoryLossyTransport`).
+
+import std.crypto
+import std.strings
+import tls
+
+/// Default per-connection initial MAX_DATA flow control limit (1 MiB).
+pub const DEFAULT_INITIAL_MAX_DATA: U64 = 1_048_576u64
+
+/// Default per-stream initial MAX_STREAM_DATA flow control limit (256 KiB).
+pub const DEFAULT_INITIAL_MAX_STREAM_DATA: U64 = 262_144u64
+
+/// Default initial bidirectional stream concurrency limit.
+pub const DEFAULT_INITIAL_MAX_STREAMS_BIDI: U64 = 128u64
+
+/// Default initial unidirectional stream concurrency limit.
+pub const DEFAULT_INITIAL_MAX_STREAMS_UNI: U64 = 64u64
+
+/// RFC 9000 §8.1 strict anti-amplification factor (`<= 3x` bytes sent prior to address validation).
+pub const ANTI_AMPLIFICATION_FACTOR: I64 = 3
+
+/// DIP transport contract decoupling Sans-IO `QuicConnection` from OS sockets (`std.net.UdpSocket`,
+/// in-memory lossy network simulators, or bare-metal NIC stacks).
+pub trait QuicUdpTransport {
+	fun SendTo(var self, data: Slice[U8], peerAddr: String) -> I64 ! QuicError
+	fun RecvFrom(var self, buf: List[U8], maxBytes: I64) -> ?struct(I64, String) ! QuicError
+}
+
+/// Endpoint role (`Client` or `Server`).
+pub enum QuicRole {
+	Client
+	Server
+}
+
+def QuicRole: Eq {
+	pub fun Eq(self, other: QuicRole) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// QUIC connection lifecycle state.
+pub enum QuicConnState {
+	Idle
+	RetrySent
+	Handshaking
+	Established
+	Closing
+	Closed
+}
+
+def QuicConnState: Eq {
+	pub fun Eq(self, other: QuicConnState) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// Configuration for a `QuicConnection` endpoint.
+pub struct QuicConfig {
+	pub serverName: String = "localhost"
+	pub alpn: String = "h3"
+	pub requireRetry: Bool = false
+	pub enable0Rtt: Bool = false
+	pub allow0RttReplayGuardInstalled: Bool = false
+	pub initialMaxData: U64 = DEFAULT_INITIAL_MAX_DATA
+	pub initialMaxStreamData: U64 = DEFAULT_INITIAL_MAX_STREAM_DATA
+	pub initialMaxStreamsBidi: U64 = DEFAULT_INITIAL_MAX_STREAMS_BIDI
+	pub initialMaxStreamsUni: U64 = DEFAULT_INITIAL_MAX_STREAMS_UNI
+	pub congestionAlgorithm: CongestionAlgorithm = .Cubic
+	pub retryTokenTtlMs: I64 = 30_000
+	pub retrySecret: Array[U8, 32] = Array.Zero()
+	pub serverEd25519Seed: Array[U8, 32] = Array.Zero()
+	pub expectedServerEd25519Pub: ?Array[U8, 32] = .None
+	pub cipherSuite: QuicCipherSuite = .Aes128GcmSha256
+}
+
+def QuicConfig {
+	pub fun DefaultClient(serverName: String) -> QuicConfig {
+		QuicConfig{ serverName: serverName }
+	}
+
+	pub fun DefaultServer(ed25519Seed: Array[U8, 32], retrySecret: Array[U8, 32]) -> QuicConfig {
+		QuicConfig{ serverEd25519Seed: ed25519Seed; retrySecret: retrySecret }
+	}
+
+	/// Validates security invariants (0-RTT is strictly OFF unless anti-replay guard is explicitly installed).
+	pub fun Validate(self) -> Unit ! QuicError {
+		if self.enable0Rtt && !self.allow0RttReplayGuardInstalled {
+			return .Err(QuicError.New(
+				.ZeroRttRejected,
+				ERR_PROTOCOL_VIOLATION,
+				"0-RTT early data is disabled by default and requires an explicit anti-replay guard",
+			))
+		}
+		.Ok(.())
+	}
+}
+
+/// Outbound UDP datagram emitted by Sans-IO `QuicConnection.PollTransmit`.
+pub struct OutboundDatagram {
+	pub peerAddr: String
+	pub bytes: List[U8]
+}
+
+/// Pending out-of-order receive chunk for a QUIC stream.
+struct StreamChunk {
+	offset: U64
+	data: List[U8]
+}
+
+/// Per-stream send/receive buffer and flow-control state.
+pub struct QuicStreamState {
+	pub id: U64
+	pub sendOffset: U64
+	pub sendMaxData: U64
+	pub sendFin: Bool
+	pub sendResetCode: ?U64
+	pub recvOffset: U64
+	pub recvMaxData: U64
+	pub recvFinalSize: ?U64
+	pub recvFin: Bool
+	pub recvResetCode: ?U64
+	pub stopSendingCode: ?U64
+	pub readable: List[U8]
+	pub pendingWrite: List[U8]
+	pub pendingWriteFin: Bool
+	oooChunks: List[StreamChunk]
+}
+
+def QuicStreamState {
+	pub fun New(id: U64, sendMax: U64, recvMax: U64) -> QuicStreamState {
+		QuicStreamState{
+			id: id
+			sendOffset: 0u64
+			sendMaxData: sendMax
+			sendFin: false
+			sendResetCode: .None
+			recvOffset: 0u64
+			recvMaxData: recvMax
+			recvFinalSize: .None
+			recvFin: false
+			recvResetCode: .None
+			stopSendingCode: .None
+			readable: []
+			pendingWrite: []
+			pendingWriteFin: false
+			oooChunks: []
+		}
+	}
+
+	/// Inserts an incoming stream frame `(offset, fin, data)` with strict final-size and flow-control checks.
+	pub fun OnRecvData(var self, offset: U64, fin: Bool, data: Slice[U8]) -> Unit ! QuicError {
+		let endOff = offset + data.Len() as U64
+		if endOff > self.recvMaxData {
+			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "stream receive flow control limit exceeded"))
+		}
+		if let .Some(fs) = self.recvFinalSize {
+			if endOff > fs || (fin && endOff != fs) {
+				return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "conflicting stream final size"))
+			}
+		} else if fin {
+			self.recvFinalSize = .Some(endOff)
+		}
+
+		if endOff <= self.recvOffset {
+			// Duplicate / already delivered
+			if let .Some(fs) = self.recvFinalSize {
+				if self.recvOffset == fs {
+					self.recvFin = true
+				}
+			}
+			return .Ok(.())
+		}
+
+		if offset <= self.recvOffset {
+			let skip = (self.recvOffset - offset) as I64
+			self.readable.AppendSlice(data[skip..data.Len()])
+			self.recvOffset = endOff
+		} else {
+			if self.oooChunks.Len() >= 256 {
+				return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "too many out-of-order stream chunks"))
+			}
+			let copy = List[U8].WithCapacity(data.Len())
+			copy.AppendSlice(data)
+			self.oooChunks.Push(StreamChunk{ offset: offset; data: copy })
+		}
+
+		// Drain contiguous out-of-order chunks
+		var progressed = true
+		for progressed {
+			progressed = false
+			let nextOoo: List[StreamChunk] = []
+			var i: I64 = 0
+			for i < self.oooChunks.Len() {
+				let ch = self.oooChunks[i]
+				let chEnd = ch.offset + ch.data.Len() as U64
+				if chEnd <= self.recvOffset {
+					// Already covered
+					progressed = true
+				} else if ch.offset <= self.recvOffset {
+					let skip = (self.recvOffset - ch.offset) as I64
+					self.readable.AppendSlice(ch.data.AsSlice()[skip..ch.data.Len()])
+					self.recvOffset = chEnd
+					progressed = true
+				} else {
+					nextOoo.Push(ch)
+				}
+				i += 1
+			}
+			self.oooChunks = nextOoo
+		}
+
+		if let .Some(fs) = self.recvFinalSize {
+			if self.recvOffset == fs {
+				self.recvFin = true
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Takes all currently contiguous readable bytes from this stream.
+	pub fun TakeReadable(var self) -> List[U8] {
+		let out = List[U8].WithCapacity(self.readable.Len())
+		out.AppendSlice(self.readable.AsSlice())
+		self.readable.Clear()
+		out
+	}
+}
+
+/// Issued Connection ID entry (RFC 9000 §5.1).
+pub struct PeerCidEntry {
+	pub seqNum: U64
+	pub cid: List[U8]
+	pub resetToken: Array[U8, 16]
+	pub retired: Bool
+}
+
+/// Active path validation state for connection migration (RFC 9000 §8.2).
+pub struct PathValidationState {
+	pub candidateAddr: String
+	pub challenge: Array[U8, 8]
+	pub pending: Bool
+	pub validated: Bool
+}
+
+/// Strict Sans-IO RFC 9000/9001/9002 QUIC v1 Connection.
+pub struct QuicConnection {
+	pub role: QuicRole
+	pub config: QuicConfig
+	pub state: QuicConnState
+	pub peerAddr: String
+	pub localCid: List[U8]
+	pub remoteCid: List[U8]
+	pub origDcid: List[U8]
+	pub retryToken: List[U8]
+	pub negotiatedAlpn: String
+
+	// Anti-amplification tracking (RFC 9000 §8.1)
+	pub addressValidated: Bool
+	pub bytesRecvBeforeValidation: I64
+	pub bytesSentBeforeValidation: I64
+	pub amplificationBlocks: I64
+
+	// Keys per encryption level
+	initialClientKeys: ?QuicPacketKeys
+	initialServerKeys: ?QuicPacketKeys
+	hsClientKeys: ?QuicPacketKeys
+	hsServerKeys: ?QuicPacketKeys
+	appClientKeys: ?QuicPacketKeys
+	appServerKeys: ?QuicPacketKeys
+	pub keyPhase: Bool
+
+	// TLS 1.3 handshake state (X25519 + Ed25519 + HKDF-SHA256)
+	localEcdhPriv: Array[U8, 32]
+	localEcdhPub: Array[U8, 32]
+	peerEcdhPub: Array[U8, 32]
+	hsTranscript: List[U8]
+	handshakeConfirmed: Bool
+	sentClientInitial: Bool
+	sentServerHandshake: Bool
+	sentClientFinished: Bool
+
+	// Packet numbers & ACK tracking
+	nextPnInitial: U64
+	nextPnHandshake: U64
+	nextPnApp: U64
+	largestRecvInitial: I64
+	largestRecvHandshake: I64
+	largestRecvApp: I64
+	recvPnsApp: List[U64]
+	needAckInitial: Bool
+	needAckHandshake: Bool
+	needAckApp: Bool
+
+	// RFC 9002 loss detection & congestion control
+	pub recovery: LossDetectionState
+
+	// Connection-level flow control & streams
+	pub connSendMaxData: U64
+	pub connSendData: U64
+	pub connRecvMaxData: U64
+	pub connRecvData: U64
+	nextClientBidiId: U64
+	nextClientUniId: U64
+	nextServerBidiId: U64
+	nextServerUniId: U64
+	streams: List[QuicStreamState]
+
+	// Connection Migration & CID pool
+	pub peerCids: List[PeerCidEntry]
+	pub localCidSeq: U64
+	pub pathValidation: PathValidationState
+	pub migrationCount: I64
+	pendingPathChallenge: ?Array[U8, 8]
+	pendingPathResponse: ?Array[U8, 8]
+	pendingControlFrames: List[QuicFrame]
+	pendingCryptoInitial: List[U8]
+	pendingCryptoHandshake: List[U8]
+	pendingRetransmitApp: List[QuicFrame]
+	closeErrorCode: U64
+	closeReason: String
+	rngState: U64
+}
+
+fun DeterministicBytes(var rng: U64, n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		out.Push(((rng >> 33u64) & 0xFFu64) as U8)
+		i += 1
+	}
+	out
+}
+
+fun DeterministicArray32(var rng: U64) -> Array[U8, 32] {
+	var arr: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		arr[i] = ((rng >> 33u64) & 0xFFu64) as U8
+		i += 1
+	}
+	arr
+}
+
+fun DeterministicArray8(var rng: U64) -> Array[U8, 8] {
+	var arr: Array[U8, 8] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		arr[i] = ((rng >> 33u64) & 0xFFu64) as U8
+		i += 1
+	}
+	arr
+}
+
+fun DeterministicArray16(var rng: U64) -> Array[U8, 16] {
+	var arr: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		arr[i] = ((rng >> 33u64) & 0xFFu64) as U8
+		i += 1
+	}
+	arr
+}
+
+fun CopyBytes(s: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s)
+	out
+}
+
+fun SlicesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun RecordRecvPn(pns: List[U64], pn: U64) {
+	// Keep sorted ascending without duplicates, bounded to latest 512 entries.
+	var i = pns.Len() - 1
+	for i >= 0 {
+		if pns[i] == pn {
+			return
+		}
+		if pns[i] < pn {
+			break
+		}
+		i -= 1
+	}
+	let insertPos = i + 1
+	pns.Push(pn)
+	var j = pns.Len() - 1
+	for j > insertPos {
+		pns[j] = pns[j - 1]
+		j -= 1
+	}
+	pns[insertPos] = pn
+	if pns.Len() > 512 {
+		let drop = pns.Len() - 512
+		var k: I64 = 0
+		for k < 512 {
+			pns[k] = pns[k + drop]
+			k += 1
+		}
+		let trimmed = List[U64].WithCapacity(512)
+		var m: I64 = 0
+		for m < 512 {
+			trimmed.Push(pns[m])
+			m += 1
+		}
+		pns.Clear()
+		pns.AppendSlice(trimmed.AsSlice())
+	}
+}
+
+fun BuildSelectiveAckRanges(pns: List[U64]) -> List[AckRange] {
+	let ranges: List[AckRange] = []
+	if pns.Len() == 0 {
+		return ranges
+	}
+	var idx = pns.Len() - 1
+	for idx >= 0 && ranges.Len() < MAX_ACK_RANGES {
+		let hi = pns[idx]
+		var lo = hi
+		idx -= 1
+		for idx >= 0 && pns[idx] + 1u64 == lo {
+			lo = pns[idx]
+			idx -= 1
+		}
+		ranges.Push(AckRange{ smallest: lo; largest: hi })
+	}
+	ranges
+}
+
+// Compact QUIC-TLS 1.3 handshake message framing carried inside CRYPTO frames:
+// [type: 1B][len: 2B BE][body...]
+const QTLS_CLIENT_HELLO: U8 = 0x01u8
+const QTLS_SERVER_HELLO: U8 = 0x02u8
+const QTLS_SERVER_CERT_VERIFY: U8 = 0x0Fu8
+const QTLS_FINISHED: U8 = 0x14u8
+
+fun EncodeQtlsMsg(mtype: U8, body: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(3 + body.Len())
+	out.Push(mtype)
+	AppendBeU16(out, body.Len() as U16)
+	out.AppendSlice(body)
+	out
+}
+
+def QuicConnection {
+	/// Creates a new Sans-IO QUIC v1 client connection targeting `peerAddr`.
+	pub fun NewClient(peerAddr: String, cfg: QuicConfig, seed: U64) -> QuicConnection ! QuicError {
+		try cfg.Validate()
+		var rng = if seed == 0u64 {
+			0xCAFEBABE12345678u64
+		} else {
+			seed
+		}
+		let localCid = DeterministicBytes(var rng, 8)
+		let origDcid = DeterministicBytes(var rng, 8)
+		let ecdhPriv = DeterministicArray32(var rng)
+		let ecdhPub = crypto.X25519Basepoint(ecdhPriv)
+		let initKeys = try DeriveInitialKeyPair(origDcid.AsSlice())
+
+		var conn = QuicConnection{
+			role: .Client
+			config: cfg
+			state: .Handshaking
+			peerAddr: peerAddr
+			localCid: localCid
+			remoteCid: CopyBytes(origDcid.AsSlice())
+			origDcid: origDcid
+			retryToken: []
+			negotiatedAlpn: cfg.alpn
+			addressValidated: true
+			bytesRecvBeforeValidation: 0
+			bytesSentBeforeValidation: 0
+			amplificationBlocks: 0
+			initialClientKeys: .Some(initKeys.clientKeys)
+			initialServerKeys: .Some(initKeys.serverKeys)
+			hsClientKeys: .None
+			hsServerKeys: .None
+			appClientKeys: .None
+			appServerKeys: .None
+			keyPhase: false
+			localEcdhPriv: ecdhPriv
+			localEcdhPub: ecdhPub
+			peerEcdhPub: Array.Zero()
+			hsTranscript: []
+			handshakeConfirmed: false
+			sentClientInitial: false
+			sentServerHandshake: false
+			sentClientFinished: false
+			nextPnInitial: 0u64
+			nextPnHandshake: 0u64
+			nextPnApp: 0u64
+			largestRecvInitial: -1
+			largestRecvHandshake: -1
+			largestRecvApp: -1
+			recvPnsApp: []
+			needAckInitial: false
+			needAckHandshake: false
+			needAckApp: false
+			recovery: LossDetectionState.New(cfg.congestionAlgorithm)
+			connSendMaxData: cfg.initialMaxData
+			connSendData: 0u64
+			connRecvMaxData: cfg.initialMaxData
+			connRecvData: 0u64
+			nextClientBidiId: 0u64
+			nextClientUniId: 2u64
+			nextServerBidiId: 1u64
+			nextServerUniId: 3u64
+			streams: []
+			peerCids: []
+			localCidSeq: 0u64
+			pathValidation: PathValidationState{
+				candidateAddr: ""
+				challenge: Array.Zero()
+				pending: false
+				validated: true
+			}
+			migrationCount: 0
+			pendingPathChallenge: .None
+			pendingPathResponse: .None
+			pendingControlFrames: []
+			pendingCryptoInitial: []
+			pendingCryptoHandshake: []
+			pendingRetransmitApp: []
+			closeErrorCode: 0u64
+			closeReason: ""
+			rngState: rng
+		}
+		conn.QueueClientHello()
+		.Ok(conn)
+	}
+
+	/// Creates a new Sans-IO QUIC v1 server connection for an incoming `peerAddr`.
+	pub fun NewServer(peerAddr: String, cfg: QuicConfig, seed: U64) -> QuicConnection ! QuicError {
+		try cfg.Validate()
+		var rng = if seed == 0u64 {
+			0xDEADBEEF87654321u64
+		} else {
+			seed
+		}
+		let localCid = DeterministicBytes(var rng, 8)
+		let ecdhPriv = DeterministicArray32(var rng)
+		let ecdhPub = crypto.X25519Basepoint(ecdhPriv)
+
+		.Ok(QuicConnection{
+			role: .Server
+			config: cfg
+			state: .Idle
+			peerAddr: peerAddr
+			localCid: localCid
+			remoteCid: []
+			origDcid: []
+			retryToken: []
+			negotiatedAlpn: cfg.alpn
+			addressValidated: false
+			bytesRecvBeforeValidation: 0
+			bytesSentBeforeValidation: 0
+			amplificationBlocks: 0
+			initialClientKeys: .None
+			initialServerKeys: .None
+			hsClientKeys: .None
+			hsServerKeys: .None
+			appClientKeys: .None
+			appServerKeys: .None
+			keyPhase: false
+			localEcdhPriv: ecdhPriv
+			localEcdhPub: ecdhPub
+			peerEcdhPub: Array.Zero()
+			hsTranscript: []
+			handshakeConfirmed: false
+			sentClientInitial: false
+			sentServerHandshake: false
+			sentClientFinished: false
+			nextPnInitial: 0u64
+			nextPnHandshake: 0u64
+			nextPnApp: 0u64
+			largestRecvInitial: -1
+			largestRecvHandshake: -1
+			largestRecvApp: -1
+			recvPnsApp: []
+			needAckInitial: false
+			needAckHandshake: false
+			needAckApp: false
+			recovery: LossDetectionState.New(cfg.congestionAlgorithm)
+			connSendMaxData: cfg.initialMaxData
+			connSendData: 0u64
+			connRecvMaxData: cfg.initialMaxData
+			connRecvData: 0u64
+			nextClientBidiId: 0u64
+			nextClientUniId: 2u64
+			nextServerBidiId: 1u64
+			nextServerUniId: 3u64
+			streams: []
+			peerCids: []
+			localCidSeq: 0u64
+			pathValidation: PathValidationState{
+				candidateAddr: ""
+				challenge: Array.Zero()
+				pending: false
+				validated: true
+			}
+			migrationCount: 0
+			pendingPathChallenge: .None
+			pendingPathResponse: .None
+			pendingControlFrames: []
+			pendingCryptoInitial: []
+			pendingCryptoHandshake: []
+			pendingRetransmitApp: []
+			closeErrorCode: 0u64
+			closeReason: ""
+			rngState: rng
+		})
+	}
+
+	fun QueueClientHello(var self) {
+		// ClientHello payload: [X25519 pub: 32B][alpnLen: 1B][alpn][sniLen: 1B][sni]
+		let body = List[U8].WithCapacity(34 + self.config.alpn.Len() + self.config.serverName.Len())
+		body.AppendSlice(self.localEcdhPub.AsSlice())
+		body.Push(self.config.alpn.Len() as U8)
+		body.AppendSlice(self.config.alpn.Bytes())
+		body.Push(self.config.serverName.Len() as U8)
+		body.AppendSlice(self.config.serverName.Bytes())
+		let msg = EncodeQtlsMsg(QTLS_CLIENT_HELLO, body.AsSlice())
+		self.hsTranscript.Clear()
+		self.hsTranscript.AppendSlice(msg.AsSlice())
+		self.pendingCryptoInitial.Clear()
+		self.pendingCryptoInitial.AppendSlice(msg.AsSlice())
+		self.sentClientInitial = false
+	}
+
+	/// Remaining outbound byte allowance under RFC 9000 §8.1 3x anti-amplification rule.
+	pub fun RemainingAmplificationBudget(self) -> I64 {
+		if self.addressValidated {
+			return 1_073_741_824
+		}
+		let limit = self.bytesRecvBeforeValidation * ANTI_AMPLIFICATION_FACTOR
+		let rem = limit - self.bytesSentBeforeValidation
+		if rem > 0 { rem } else { 0 }
+	}
+
+	pub fun IsEstablished(self) -> Bool {
+		self.state == .Established
+	}
+
+	/// Opens a new local bidirectional (`0, 4, 8...` for client; `1, 5, 9...` for server) or unidirectional stream.
+	pub fun OpenStream(var self, bidi: Bool) -> U64 ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.StreamState, ERR_STREAM_STATE_ERROR, "cannot open stream before handshake established"))
+		}
+		let sid: U64 = match self.role {
+			.Client => if bidi {
+				let id = self.nextClientBidiId
+				self.nextClientBidiId += 4u64
+				id
+			} else {
+				let id = self.nextClientUniId
+				self.nextClientUniId += 4u64
+				id
+			}
+			.Server => if bidi {
+				let id = self.nextServerBidiId
+				self.nextServerBidiId += 4u64
+				id
+			} else {
+				let id = self.nextServerUniId
+				self.nextServerUniId += 4u64
+				id
+			}
+		}
+		if sid > MAX_STREAM_ID {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
+		}
+		_ = self.EnsureStream(sid)
+		.Ok(sid)
+	}
+
+	fun FindStreamIndex(self, sid: U64) -> I64 {
+		var i: I64 = 0
+		for i < self.streams.Len() {
+			if self.streams[i].id == sid {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun EnsureStream(var self, sid: U64) -> I64 {
+		let idx = self.FindStreamIndex(sid)
+		if idx >= 0 {
+			return idx
+		}
+		self.streams.Push(QuicStreamState.New(sid, self.config.initialMaxStreamData, self.config.initialMaxStreamData))
+		self.streams.Len() - 1
+	}
+
+	/// Queues `data` (and optional `fin`) for transmission on stream `sid`.
+	pub fun StreamWrite(var self, sid: U64, data: Slice[U8], fin: Bool) -> Unit ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.StreamState, ERR_STREAM_STATE_ERROR, "connection not established"))
+		}
+		if sid > MAX_STREAM_ID {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "oversized stream ID"))
+		}
+		let idx = self.EnsureStream(sid)
+		var st = self.streams[idx]
+		if st.sendResetCode.IsSome() {
+			return .Err(QuicError.New(.StreamState, ERR_STREAM_STATE_ERROR, "stream already reset"))
+		}
+		if st.sendOffset + st.pendingWrite.Len() as U64 + data.Len() as U64 > st.sendMaxData {
+			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "stream send flow control exceeded"))
+		}
+		if self.connSendData + data.Len() as U64 > self.connSendMaxData {
+			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "connection send flow control exceeded"))
+		}
+		if data.Len() > 0 {
+			st.pendingWrite.AppendSlice(data)
+		}
+		if fin {
+			st.pendingWriteFin = true
+		}
+		self.streams[idx] = st
+		.Ok(.())
+	}
+
+	/// Reads available contiguous bytes from stream `sid` (`(bytes, fin)`).
+	pub fun StreamRead(var self, sid: U64) -> struct(List[U8], Bool) {
+		let idx = self.FindStreamIndex(sid)
+		if idx < 0 {
+			return .([], false)
+		}
+		var st = self.streams[idx]
+		let out = st.TakeReadable()
+		let fin = st.recvFin
+		self.streams[idx] = st
+		.(out, fin)
+	}
+
+	/// Returns all stream IDs that currently have unread bytes or FIN.
+	pub fun ReadableStreamIds(self) -> List[U64] {
+		let ids: List[U64] = []
+		var i: I64 = 0
+		for i < self.streams.Len() {
+			let st = self.streams[i]
+			if st.readable.Len() > 0 || st.recvFin {
+				ids.Push(st.id)
+			}
+			i += 1
+		}
+		ids
+	}
+
+	/// Sends `RESET_STREAM` on stream `sid`.
+	pub fun ResetStream(var self, sid: U64, appErrorCode: U64) -> Unit ! QuicError {
+		let idx = self.EnsureStream(sid)
+		var st = self.streams[idx]
+		st.sendResetCode = .Some(appErrorCode)
+		let finalSize = st.sendOffset
+		self.streams[idx] = st
+		self.pendingControlFrames.Push(.ResetStream(sid, appErrorCode, finalSize))
+		.Ok(.())
+	}
+
+	/// Sends `STOP_SENDING` on stream `sid`.
+	pub fun StopSending(var self, sid: U64, appErrorCode: U64) -> Unit ! QuicError {
+		let idx = self.EnsureStream(sid)
+		var st = self.streams[idx]
+		st.stopSendingCode = .Some(appErrorCode)
+		self.streams[idx] = st
+		self.pendingControlFrames.Push(.StopSending(sid, appErrorCode))
+		.Ok(.())
+	}
+
+	/// Issues a fresh `NEW_CONNECTION_ID` to the peer for seamless connection migration.
+	pub fun IssueNewConnectionId(var self) -> List[U8] {
+		self.localCidSeq += 1u64
+		let cid = DeterministicBytes(var self.rngState, 8)
+		let rtok = DeterministicArray16(var self.rngState)
+		self.pendingControlFrames.Push(.NewConnectionId(self.localCidSeq, 0u64, cid, rtok))
+		cid
+	}
+
+	/// Initiates active client-side connection migration to a new CID / peer path, sending `PATH_CHALLENGE`.
+	pub fun MigratePath(var self, newPeerAddr: String) -> Unit ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.PathValidationFailed, ERR_PROTOCOL_VIOLATION, "cannot migrate before established"))
+		}
+		// Switch to an unused peer CID if available
+		var i: I64 = 0
+		for i < self.peerCids.Len() {
+			if !self.peerCids[i].retired {
+				self.remoteCid = CopyBytes(self.peerCids[i].cid.AsSlice())
+				break
+			}
+			i += 1
+		}
+		let chal = DeterministicArray8(var self.rngState)
+		self.pathValidation = PathValidationState{
+			candidateAddr: newPeerAddr
+			challenge: chal
+			pending: true
+			validated: false
+		}
+		self.peerAddr = newPeerAddr
+		self.pendingPathChallenge = .Some(chal)
+		.Ok(.())
+	}
+
+	/// Initiates an RFC 9001 §6 1-RTT Key Update (`quic ku`).
+	pub fun TriggerKeyUpdate(var self) -> Unit ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.CryptoFailed, ERR_KEY_UPDATE_ERROR, "key update requires established 1-RTT state"))
+		}
+		if let .Some(ck) = self.appClientKeys {
+			self.appClientKeys = .Some(try ck.NextGeneration())
+		}
+		if let .Some(sk) = self.appServerKeys {
+			self.appServerKeys = .Some(try sk.NextGeneration())
+		}
+		self.keyPhase = !self.keyPhase
+		.Ok(.())
+	}
+
+	/// Gracefully closes the connection with `CONNECTION_CLOSE`.
+	pub fun Close(var self, isApp: Bool, errCode: U64, reason: String) {
+		self.closeErrorCode = errCode
+		self.closeReason = reason
+		self.pendingControlFrames.Push(.ConnectionClose(isApp, errCode, 0u64, reason))
+		self.state = .Closing
+	}
+
+	/// Feeds an incoming raw UDP datagram from `fromAddr` at timestamp `nowMs` into the Sans-IO state machine.
+	/// May return an immediate Retry datagram if `requireRetry == true` and Initial lacks a valid Retry token.
+	pub fun OnDatagramReceived(
+		var self,
+		raw: Slice[U8],
+		fromAddr: String,
+		nowMs: I64,
+	) -> ?OutboundDatagram ! QuicError {
+		if raw.Len() < 2 {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "datagram too short"))
+		}
+		if !self.addressValidated {
+			self.bytesRecvBeforeValidation += raw.Len()
+		}
+
+		// Handle coalesced packets within a single UDP datagram (RFC 9000 §12.2).
+		var off: I64 = 0
+		for off < raw.Len() {
+			let slice = raw[off..raw.Len()]
+			let hdr = try ParsePacketHeaderPrefix(slice, self.localCid.Len())
+
+			// 0-RTT is rejected unless explicitly enabled with anti-replay guard.
+			if hdr.packetType == .ZeroRtt {
+				if !self.config.enable0Rtt || !self.config.allow0RttReplayGuardInstalled {
+					return .Err(QuicError.New(.ZeroRttRejected, ERR_PROTOCOL_VIOLATION, "0-RTT rejected (disabled by default)"))
+				}
+			}
+
+			// Handle Retry packet on Client
+			if hdr.packetType == .Retry {
+				if self.role != .Client {
+					return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "server received Retry packet"))
+				}
+				let retryPkt = try ParseAndVerifyRetryPacket(slice, self.origDcid.AsSlice())
+				self.remoteCid = CopyBytes(retryPkt.scid.AsSlice())
+				self.retryToken = CopyBytes(retryPkt.token.AsSlice())
+				let newInitKeys = try DeriveInitialKeyPair(self.remoteCid.AsSlice())
+				self.initialClientKeys = .Some(newInitKeys.clientKeys)
+				self.initialServerKeys = .Some(newInitKeys.serverKeys)
+				self.QueueClientHello()
+				return .Ok(.None)
+			}
+
+			// Server first Initial handling + optional Retry issuance
+			if self.role == .Server && hdr.packetType == .Initial && self.initialClientKeys.IsNone() {
+				if raw.Len() < MIN_INITIAL_DATAGRAM_BYTES {
+					return .Err(QuicError.New(
+						.ProtocolViolation,
+						ERR_PROTOCOL_VIOLATION,
+						"client Initial datagram must be >= 1200 bytes (RFC 9000 §14.1)",
+					))
+				}
+				if self.config.requireRetry {
+					let codec = RetryTokenCodec.New(self.config.retrySecret)
+					if hdr.token.Len() == 0 {
+						let tok = codec.Issue(fromAddr, hdr.dcid.AsSlice(), nowMs)
+						let retryBytes = try BuildRetryPacket(
+							hdr.dcid.AsSlice(),
+							hdr.scid.AsSlice(),
+							self.localCid.AsSlice(),
+							tok.AsSlice(),
+						)
+						if !self.addressValidated && retryBytes.Len() > self.RemainingAmplificationBudget() {
+							self.amplificationBlocks += 1
+							return .Err(QuicError.New(
+								.AmplificationBlocked,
+								ERR_PROTOCOL_VIOLATION,
+								"retry blocked by 3x anti-amplification budget",
+							))
+						}
+						self.bytesSentBeforeValidation += retryBytes.Len()
+						self.state = .RetrySent
+						return .Ok(.Some(OutboundDatagram{ peerAddr: fromAddr; bytes: retryBytes }))
+					}
+					let verifiedOrigDcid = try codec.Verify(
+						hdr.token.AsSlice(),
+						fromAddr,
+						nowMs,
+						self.config.retryTokenTtlMs,
+					)
+					self.origDcid = verifiedOrigDcid
+					self.addressValidated = true
+				} else {
+					self.origDcid = CopyBytes(hdr.dcid.AsSlice())
+				}
+				self.remoteCid = CopyBytes(hdr.scid.AsSlice())
+				self.peerAddr = fromAddr
+				let initKeys = try DeriveInitialKeyPair(hdr.dcid.AsSlice())
+				self.initialClientKeys = .Some(initKeys.clientKeys)
+				self.initialServerKeys = .Some(initKeys.serverKeys)
+				self.state = .Handshaking
+			}
+
+			// Detect NAT rebinding / peer migration on established 1-RTT packets
+			if self.state == .Established && hdr.packetType == .OneRtt && fromAddr != self.peerAddr {
+				let chal = DeterministicArray8(var self.rngState)
+				self.pathValidation = PathValidationState{
+					candidateAddr: fromAddr
+					challenge: chal
+					pending: true
+					validated: false
+				}
+				self.pendingPathChallenge = .Some(chal)
+				self.peerAddr = fromAddr
+				self.migrationCount += 1
+			}
+
+			// Select decryption keys and largest received PN for this packet space
+			let space: PacketSpace = match hdr.packetType {
+				.Initial => .Initial
+				.Handshake => .Handshake
+				_ => .ApplicationData
+			}
+			let rxKeysOpt: ?QuicPacketKeys = match space {
+				.Initial => if self.role == .Client {
+					self.initialServerKeys
+				} else {
+					self.initialClientKeys
+				}
+				.Handshake => if self.role == .Client {
+					self.hsServerKeys
+				} else {
+					self.hsClientKeys
+				}
+				.ApplicationData => if self.role == .Client {
+					self.appServerKeys
+				} else {
+					self.appClientKeys
+				}
+			}
+			let rxKeys = match rxKeysOpt {
+				.Some(k) => k
+				.None => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "missing keys for packet space"))
+			}
+			let largestPn = match space {
+				.Initial => self.largestRecvInitial
+				.Handshake => self.largestRecvHandshake
+				.ApplicationData => self.largestRecvApp
+			}
+			let unp = try UnprotectPacket(slice, self.localCid.Len(), largestPn, rxKeys)
+			let pnI64 = unp.packetNumber as I64
+			match space {
+				.Initial => {
+					if pnI64 > self.largestRecvInitial {
+						self.largestRecvInitial = pnI64
+					}
+					if self.role == .Client && unp.header.scid.Len() > 0 {
+						self.remoteCid = CopyBytes(unp.header.scid.AsSlice())
+					}
+				}
+				.Handshake => {
+					if pnI64 > self.largestRecvHandshake {
+						self.largestRecvHandshake = pnI64
+					}
+					// Server validates client address upon receiving a valid Handshake packet (RFC 9000 §8.1).
+					if self.role == .Server {
+						self.addressValidated = true
+					}
+				}
+				.ApplicationData => {
+					if pnI64 > self.largestRecvApp {
+						self.largestRecvApp = pnI64
+					}
+					RecordRecvPn(self.recvPnsApp, unp.packetNumber)
+				}
+			}
+
+			let frames = try DecodeFrames(unp.payload.AsSlice())
+			var ackEliciting = false
+			var fi: I64 = 0
+			for fi < frames.Len() {
+				let f = frames[fi]
+				match f {
+					.Padding(_) => {}
+					.Ack(la, ad, ranges) => {
+						let lost = self.recovery.OnAckReceived(
+							space,
+							la,
+							ad as I64,
+							ranges,
+							nowMs,
+							self.handshakeConfirmed,
+						)
+						var li: I64 = 0
+						for li < lost.Len() {
+							let lp = lost[li]
+							if lp.space == .ApplicationData {
+								var lf: I64 = 0
+								for lf < lp.payloadFrames.Len() {
+									self.pendingRetransmitApp.Push(lp.payloadFrames[lf])
+									lf += 1
+								}
+							}
+							li += 1
+						}
+					}
+					.Ping => ackEliciting = true
+					.Crypto(_, data) => {
+						ackEliciting = true
+						try self.ProcessCryptoBytes(space, data.AsSlice())
+					}
+					.Stream(sid, soff, fin, data) => {
+						ackEliciting = true
+						if sid > MAX_STREAM_ID {
+							return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
+						}
+						if self.connRecvData + data.Len() as U64 > self.connRecvMaxData {
+							return .Err(QuicError.New(
+								.FlowControl,
+								ERR_FLOW_CONTROL_ERROR,
+								"connection receive flow control exceeded",
+							))
+						}
+						let sidx = self.EnsureStream(sid)
+						var st = self.streams[sidx]
+						try st.OnRecvData(soff, fin, data.AsSlice())
+						self.streams[sidx] = st
+						self.connRecvData += data.Len() as U64
+					}
+					.MaxData(md) => {
+						ackEliciting = true
+						if md > self.connSendMaxData {
+							self.connSendMaxData = md
+						}
+					}
+					.MaxStreamData(sid, md) => {
+						ackEliciting = true
+						let sidx = self.EnsureStream(sid)
+						var st = self.streams[sidx]
+						if md > st.sendMaxData {
+							st.sendMaxData = md
+							self.streams[sidx] = st
+						}
+					}
+					.MaxStreams(_, _) => ackEliciting = true
+					.DataBlocked(_) => {
+						ackEliciting = true
+						self.connRecvMaxData += self.config.initialMaxData
+						self.pendingControlFrames.Push(.MaxData(self.connRecvMaxData))
+					}
+					.StreamDataBlocked(sid, _) => {
+						ackEliciting = true
+						let sidx = self.EnsureStream(sid)
+						var st = self.streams[sidx]
+						st.recvMaxData += self.config.initialMaxStreamData
+						let nextMax = st.recvMaxData
+						self.streams[sidx] = st
+						self.pendingControlFrames.Push(.MaxStreamData(sid, nextMax))
+					}
+					.ResetStream(sid, ec, fs) => {
+						ackEliciting = true
+						let sidx = self.EnsureStream(sid)
+						var st = self.streams[sidx]
+						st.recvResetCode = .Some(ec)
+						st.recvFinalSize = .Some(fs)
+						st.recvFin = true
+						self.streams[sidx] = st
+					}
+					.StopSending(sid, ec) => {
+						ackEliciting = true
+						let sidx = self.EnsureStream(sid)
+						var st = self.streams[sidx]
+						st.stopSendingCode = .Some(ec)
+						self.streams[sidx] = st
+					}
+					.NewConnectionId(seq, retirePriorTo, cid, rtok) => {
+						ackEliciting = true
+						self.peerCids.Push(PeerCidEntry{
+							seqNum: seq
+							cid: cid
+							resetToken: rtok
+							retired: false
+						})
+						var ci: I64 = 0
+						for ci < self.peerCids.Len() {
+							if self.peerCids[ci].seqNum < retirePriorTo {
+								var ent = self.peerCids[ci]
+								ent.retired = true
+								self.peerCids[ci] = ent
+							}
+							ci += 1
+						}
+					}
+					.RetireConnectionId(_) => ackEliciting = true
+					.PathChallenge(chal) => {
+						ackEliciting = true
+						self.pendingPathResponse = .Some(chal)
+					}
+					.PathResponse(resp) => {
+						ackEliciting = true
+						if self.pathValidation.pending &&
+								SlicesEq(resp.AsSlice(), self.pathValidation.challenge.AsSlice()) {
+							self.pathValidation.pending = false
+							self.pathValidation.validated = true
+							self.addressValidated = true
+						}
+					}
+					.HandshakeDone => {
+						ackEliciting = true
+						self.handshakeConfirmed = true
+						self.state = .Established
+					}
+					.NewToken(tok) => {
+						ackEliciting = true
+						self.retryToken = tok
+					}
+					.ConnectionClose(_, ec, _, reason) => {
+						self.closeErrorCode = ec
+						self.closeReason = reason
+						self.state = .Closed
+					}
+				}
+				fi += 1
+			}
+			if ackEliciting {
+				match space {
+					.Initial => self.needAckInitial = true
+					.Handshake => self.needAckHandshake = true
+					.ApplicationData => self.needAckApp = true
+				}
+			}
+			off += unp.consumedBytes
+		}
+		.Ok(.None)
+	}
+
+	fun DeriveHandshakeAndAppKeys(var self, sharedSecret: Array[U8, 32]) -> Unit ! QuicError {
+		let alg = self.config.cipherSuite.HashAlg()
+		let emptySalt: List[U8] = []
+		let ssList = CopyBytes(sharedSecret.AsSlice())
+		let hsSecret = tls.HkdfExtract(alg, emptySalt, ssList)
+		let th = tls.HashDigest(alg, self.hsTranscript)
+
+		let cHs = match tls.HkdfExpandLabel(alg, hsSecret, "c hs traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		let sHs = match tls.HkdfExpandLabel(alg, hsSecret, "s hs traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		self.hsClientKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, cHs))
+		self.hsServerKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, sHs))
+
+		let cAp = match tls.HkdfExpandLabel(alg, hsSecret, "c ap traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		let sAp = match tls.HkdfExpandLabel(alg, hsSecret, "s ap traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		self.appClientKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, cAp))
+		self.appServerKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, sAp))
+		.Ok(.())
+	}
+
+	fun ProcessCryptoBytes(var self, space: PacketSpace, data: Slice[U8]) -> Unit ! QuicError {
+		var off: I64 = 0
+		for off + 3 <= data.Len() {
+			let mtype = data[off]
+			let mlen = ((data[off + 1] as I64) << 8) | (data[off + 2] as I64)
+			if off + 3 + mlen > data.Len() {
+				return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "truncated TLS handshake message in CRYPTO"))
+			}
+			let rawMsg = data[off..off + 3 + mlen]
+			let body = data[off + 3..off + 3 + mlen]
+			off += 3 + mlen
+
+			if mtype == QTLS_CLIENT_HELLO && self.role == .Server && space == .Initial {
+				if body.Len() < 34 {
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed ClientHello"))
+				}
+				var i: I64 = 0
+				for i < 32 {
+					self.peerEcdhPub[i] = body[i]
+					i += 1
+				}
+				let alpnLen = body[32] as I64
+				if 33 + alpnLen <= body.Len() {
+					self.negotiatedAlpn = BytesToString(body[33..33 + alpnLen])
+				}
+				self.hsTranscript.Clear()
+				self.hsTranscript.AppendSlice(rawMsg)
+
+				// Build ServerHello: [X25519 pub: 32B][alpnLen: 1B][alpn]
+				let shBody = List[U8].WithCapacity(33 + self.negotiatedAlpn.Len())
+				shBody.AppendSlice(self.localEcdhPub.AsSlice())
+				shBody.Push(self.negotiatedAlpn.Len() as U8)
+				shBody.AppendSlice(self.negotiatedAlpn.Bytes())
+				let shMsg = EncodeQtlsMsg(QTLS_SERVER_HELLO, shBody.AsSlice())
+				self.hsTranscript.AppendSlice(shMsg.AsSlice())
+				self.pendingCryptoInitial.AppendSlice(shMsg.AsSlice())
+
+				let shared = match crypto.X25519(self.localEcdhPriv, self.peerEcdhPub) {
+					.Ok(s) => s
+					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+				try self.DeriveHandshakeAndAppKeys(shared)
+
+				// Build Server CertificateVerify (Ed25519 over transcript hash) + Finished in Handshake space
+				let alg = self.config.cipherSuite.HashAlg()
+				let thBeforeCv = tls.HashDigest(alg, self.hsTranscript)
+				let srvPub = crypto.Ed25519PublicKey(self.config.serverEd25519Seed)
+				let sig = crypto.Ed25519SignWithPublicKey(self.config.serverEd25519Seed, srvPub, thBeforeCv.AsSlice())
+				let cvBody = List[U8].WithCapacity(96)
+				cvBody.AppendSlice(srvPub.AsSlice())
+				cvBody.AppendSlice(sig.AsSlice())
+				let cvMsg = EncodeQtlsMsg(QTLS_SERVER_CERT_VERIFY, cvBody.AsSlice())
+				self.hsTranscript.AppendSlice(cvMsg.AsSlice())
+
+				let thFin = tls.HashDigest(alg, self.hsTranscript)
+				let sHsSec = match self.hsServerKeys {
+					.Some(k) => k.secret
+					.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsServerKeys"))
+				}
+				let finData = match tls.ComputeFinishedVerifyData(alg, sHsSec, thFin) {
+					.Ok(v) => v
+					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+				}
+				let finMsg = EncodeQtlsMsg(QTLS_FINISHED, finData.AsSlice())
+				self.hsTranscript.AppendSlice(finMsg.AsSlice())
+
+				self.pendingCryptoHandshake.AppendSlice(cvMsg.AsSlice())
+				self.pendingCryptoHandshake.AppendSlice(finMsg.AsSlice())
+			} else if mtype == QTLS_SERVER_HELLO && self.role == .Client && space == .Initial {
+				if body.Len() < 33 {
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed ServerHello"))
+				}
+				var i: I64 = 0
+				for i < 32 {
+					self.peerEcdhPub[i] = body[i]
+					i += 1
+				}
+				let alpnLen = body[32] as I64
+				if 33 + alpnLen <= body.Len() {
+					self.negotiatedAlpn = BytesToString(body[33..33 + alpnLen])
+				}
+				self.hsTranscript.AppendSlice(rawMsg)
+				let shared = match crypto.X25519(self.localEcdhPriv, self.peerEcdhPub) {
+					.Ok(s) => s
+					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+				try self.DeriveHandshakeAndAppKeys(shared)
+			} else if mtype == QTLS_SERVER_CERT_VERIFY && self.role == .Client && space == .Handshake {
+				if body.Len() != 96 {
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed Server CertificateVerify"))
+				}
+				var srvPub: Array[U8, 32] = Array.Zero()
+				var sig: Array[U8, 64] = Array.Zero()
+				var i: I64 = 0
+				for i < 32 {
+					srvPub[i] = body[i]
+					i += 1
+				}
+				var j: I64 = 0
+				for j < 64 {
+					sig[j] = body[32 + j]
+					j += 1
+				}
+				if let .Some(expPub) = self.config.expectedServerEd25519Pub {
+					if !crypto.ConstantTimeEq(srvPub.AsSlice(), expPub.AsSlice()) {
+						return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "server Ed25519 public key pin mismatch"))
+					}
+				}
+				let alg = self.config.cipherSuite.HashAlg()
+				let thBeforeCv = tls.HashDigest(alg, self.hsTranscript)
+				if !crypto.Ed25519Verify(srvPub, thBeforeCv.AsSlice(), sig) {
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "server CertificateVerify signature invalid"))
+				}
+				self.hsTranscript.AppendSlice(rawMsg)
+			} else if mtype == QTLS_FINISHED && self.role == .Client && space == .Handshake {
+				let alg = self.config.cipherSuite.HashAlg()
+				let thFin = tls.HashDigest(alg, self.hsTranscript)
+				let sHsSec = match self.hsServerKeys {
+					.Some(k) => k.secret
+					.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsServerKeys"))
+				}
+				let expected = match tls.ComputeFinishedVerifyData(alg, sHsSec, thFin) {
+					.Ok(v) => v
+					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+				}
+				if !crypto.ConstantTimeEq(expected.AsSlice(), body) {
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "server Finished MAC mismatch"))
+				}
+				self.hsTranscript.AppendSlice(rawMsg)
+
+				// Queue Client Finished in Handshake space
+				let thCli = tls.HashDigest(alg, self.hsTranscript)
+				let cHsSec = match self.hsClientKeys {
+					.Some(k) => k.secret
+					.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsClientKeys"))
+				}
+				let cFin = match tls.ComputeFinishedVerifyData(alg, cHsSec, thCli) {
+					.Ok(v) => v
+					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+				}
+				let cFinMsg = EncodeQtlsMsg(QTLS_FINISHED, cFin.AsSlice())
+				self.pendingCryptoHandshake.AppendSlice(cFinMsg.AsSlice())
+				self.state = .Established
+			} else if mtype == QTLS_FINISHED && self.role == .Server && space == .Handshake {
+				let alg = self.config.cipherSuite.HashAlg()
+				let thCli = tls.HashDigest(alg, self.hsTranscript)
+				let cHsSec = match self.hsClientKeys {
+					.Some(k) => k.secret
+					.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsClientKeys"))
+				}
+				let expected = match tls.ComputeFinishedVerifyData(alg, cHsSec, thCli) {
+					.Ok(v) => v
+					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+				}
+				if !crypto.ConstantTimeEq(expected.AsSlice(), body) {
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "client Finished MAC mismatch"))
+				}
+				self.handshakeConfirmed = true
+				self.state = .Established
+				self.pendingControlFrames.Push(.HandshakeDone)
+				_ = self.IssueNewConnectionId()
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Triggers RFC 9002 PTO timeout checks at `nowMs` and queues any lost/probe frames for retransmission.
+	pub fun OnTimeout(var self, nowMs: I64) {
+		let probes = self.recovery.OnLossDetectionTimeout(nowMs)
+		var i: I64 = 0
+		for i < probes.Len() {
+			let sp = probes[i]
+			if sp.space == .ApplicationData {
+				var fi: I64 = 0
+				for fi < sp.payloadFrames.Len() {
+					self.pendingRetransmitApp.Push(sp.payloadFrames[fi])
+					fi += 1
+				}
+			} else if sp.space == .Initial && self.role == .Client && !self.handshakeConfirmed {
+				self.sentClientInitial = false
+			}
+			i += 1
+		}
+	}
+
+	/// Emits the next encrypted UDP datagram ready to transmit at `nowMs`, strictly enforcing
+	/// RFC 9000 §8.1 `<= 3x` anti-amplification and RFC 9002 CWND limits.
+	pub fun PollTransmit(var self, nowMs: I64) -> ?OutboundDatagram ! QuicError {
+		if self.state == .Closed {
+			return .Ok(.None)
+		}
+
+		// 1. Initial space (ClientHello / ServerHello / Initial ACK)
+		if self.pendingCryptoInitial.Len() > 0 || self.needAckInitial {
+			let keysOpt = if self.role == .Client {
+				self.initialClientKeys
+			} else {
+				self.initialServerKeys
+			}
+			if let .Some(keys) = keysOpt {
+				let frames: List[QuicFrame] = []
+				let payload = List[U8].WithCapacity(256)
+				if self.needAckInitial && self.largestRecvInitial >= 0 {
+					let la = self.largestRecvInitial as U64
+					let f = QuicFrame.Ack(la, 0u64, [AckRange{ smallest: 0u64; largest: la }])
+					try EncodeFrame(payload, f)
+					frames.Push(f)
+					self.needAckInitial = false
+				}
+				var ackEliciting = false
+				if self.pendingCryptoInitial.Len() > 0 {
+					let cdata = CopyBytes(self.pendingCryptoInitial.AsSlice())
+					let f = QuicFrame.Crypto(0u64, cdata)
+					try EncodeFrame(payload, f)
+					frames.Push(f)
+					self.pendingCryptoInitial.Clear()
+					self.sentClientInitial = true
+					ackEliciting = true
+				}
+				let minLen = if self.role == .Client {
+					MIN_INITIAL_DATAGRAM_BYTES
+				} else {
+					0
+				}
+				let pn = self.nextPnInitial
+				let pkt = try BuildProtectedPacket(
+					.Initial,
+					self.remoteCid.AsSlice(),
+					self.localCid.AsSlice(),
+					self.retryToken.AsSlice(),
+					pn,
+					self.recovery.LargestAcked(.Initial),
+					false,
+					keys,
+					payload.AsSlice(),
+					minLen,
+				)
+				if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
+					self.amplificationBlocks += 1
+					return .Ok(.None)
+				}
+				self.nextPnInitial += 1u64
+				if !self.addressValidated {
+					self.bytesSentBeforeValidation += pkt.Len()
+				}
+				self.recovery.OnPacketSent(SentPacketInfo{
+					space: .Initial
+					pn: pn
+					sentAtMs: nowMs
+					sentBytes: pkt.Len()
+					ackEliciting: ackEliciting
+					inFlight: ackEliciting
+					payloadFrames: frames
+				})
+				return .Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
+			}
+		}
+
+		// 2. Handshake space (Server CertVerify+Finished / Client Finished / Handshake ACK)
+		if self.pendingCryptoHandshake.Len() > 0 || self.needAckHandshake {
+			let keysOpt = if self.role == .Client {
+				self.hsClientKeys
+			} else {
+				self.hsServerKeys
+			}
+			if let .Some(keys) = keysOpt {
+				let frames: List[QuicFrame] = []
+				let payload = List[U8].WithCapacity(256)
+				if self.needAckHandshake && self.largestRecvHandshake >= 0 {
+					let la = self.largestRecvHandshake as U64
+					let f = QuicFrame.Ack(la, 0u64, [AckRange{ smallest: 0u64; largest: la }])
+					try EncodeFrame(payload, f)
+					frames.Push(f)
+					self.needAckHandshake = false
+				}
+				var ackEliciting = false
+				if self.pendingCryptoHandshake.Len() > 0 {
+					let cdata = CopyBytes(self.pendingCryptoHandshake.AsSlice())
+					let f = QuicFrame.Crypto(0u64, cdata)
+					try EncodeFrame(payload, f)
+					frames.Push(f)
+					self.pendingCryptoHandshake.Clear()
+					ackEliciting = true
+				}
+				let pn = self.nextPnHandshake
+				let pkt = try BuildProtectedPacket(
+					.Handshake,
+					self.remoteCid.AsSlice(),
+					self.localCid.AsSlice(),
+					[],
+					pn,
+					self.recovery.LargestAcked(.Handshake),
+					false,
+					keys,
+					payload.AsSlice(),
+					0,
+				)
+				if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
+					self.amplificationBlocks += 1
+					return .Ok(.None)
+				}
+				self.nextPnHandshake += 1u64
+				if !self.addressValidated {
+					self.bytesSentBeforeValidation += pkt.Len()
+				}
+				self.recovery.OnPacketSent(SentPacketInfo{
+					space: .Handshake
+					pn: pn
+					sentAtMs: nowMs
+					sentBytes: pkt.Len()
+					ackEliciting: ackEliciting
+					inFlight: ackEliciting
+					payloadFrames: frames
+				})
+				return .Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
+			}
+		}
+
+		// 3. 1-RTT Application Data space
+		let appKeysOpt = if self.role == .Client {
+			self.appClientKeys
+		} else {
+			self.appServerKeys
+		}
+		let appKeys = match appKeysOpt {
+			.Some(k) => k
+			.None => return .Ok(.None)
+		}
+
+		let frames: List[QuicFrame] = []
+		let payload = List[U8].WithCapacity(1200)
+		var ackEliciting = false
+
+		if self.needAckApp && self.largestRecvApp >= 0 {
+			let ranges = BuildSelectiveAckRanges(self.recvPnsApp)
+			if ranges.Len() > 0 {
+				let f = QuicFrame.Ack(ranges[0].largest, 0u64, ranges)
+				try EncodeFrame(payload, f)
+				frames.Push(f)
+			}
+			self.needAckApp = false
+		}
+		if let .Some(chal) = self.pendingPathChallenge {
+			let f = QuicFrame.PathChallenge(chal)
+			try EncodeFrame(payload, f)
+			frames.Push(f)
+			self.pendingPathChallenge = .None
+			ackEliciting = true
+		}
+		if let .Some(resp) = self.pendingPathResponse {
+			let f = QuicFrame.PathResponse(resp)
+			try EncodeFrame(payload, f)
+			frames.Push(f)
+			self.pendingPathResponse = .None
+			ackEliciting = true
+		}
+
+		// Flush control frames
+		if self.pendingControlFrames.Len() > 0 {
+			let nextCtrl: List[QuicFrame] = []
+			var ci: I64 = 0
+			for ci < self.pendingControlFrames.Len() {
+				if payload.Len() < 1000 {
+					let cf = self.pendingControlFrames[ci]
+					try EncodeFrame(payload, cf)
+					frames.Push(cf)
+					ackEliciting = true
+				} else {
+					nextCtrl.Push(self.pendingControlFrames[ci])
+				}
+				ci += 1
+			}
+			self.pendingControlFrames = nextCtrl
+		}
+
+		// Flush retransmissions first
+		if self.pendingRetransmitApp.Len() > 0 && self.recovery.cc.AvailableWindow() > 0 {
+			let nextRetx: List[QuicFrame] = []
+			var ri: I64 = 0
+			for ri < self.pendingRetransmitApp.Len() {
+				if payload.Len() < 1050 {
+					let rf = self.pendingRetransmitApp[ri]
+					try EncodeFrame(payload, rf)
+					frames.Push(rf)
+					ackEliciting = true
+				} else {
+					nextRetx.Push(self.pendingRetransmitApp[ri])
+				}
+				ri += 1
+			}
+			self.pendingRetransmitApp = nextRetx
+		}
+
+		// Flush pending stream writes respecting CWND & MTU (1100B payload budget per datagram)
+		if self.state == .Established && self.recovery.cc.AvailableWindow() > 0 {
+			var si: I64 = 0
+			for si < self.streams.Len() && payload.Len() < 1050 {
+				var st = self.streams[si]
+				if st.pendingWrite.Len() > 0 || (st.pendingWriteFin && !st.sendFin) {
+					let room = 1100 - payload.Len()
+					let take = if st.pendingWrite.Len() <= room {
+						st.pendingWrite.Len()
+					} else {
+						room
+					}
+					let chunk = List[U8].WithCapacity(take)
+					if take > 0 {
+						chunk.AppendSlice(st.pendingWrite.AsSlice()[0..take])
+					}
+					let isFin = st.pendingWriteFin && take == st.pendingWrite.Len()
+					let sf = QuicFrame.Stream(st.id, st.sendOffset, isFin, chunk)
+					try EncodeFrame(payload, sf)
+					frames.Push(sf)
+					st.sendOffset += take as U64
+					self.connSendData += take as U64
+					if take == st.pendingWrite.Len() {
+						st.pendingWrite.Clear()
+					} else {
+						let rem = List[U8].WithCapacity(st.pendingWrite.Len() - take)
+						rem.AppendSlice(st.pendingWrite.AsSlice()[take..st.pendingWrite.Len()])
+						st.pendingWrite = rem
+					}
+					if isFin {
+						st.sendFin = true
+						st.pendingWriteFin = false
+					}
+					self.streams[si] = st
+					ackEliciting = true
+				}
+				si += 1
+			}
+		}
+
+		if frames.Len() == 0 {
+			return .Ok(.None)
+		}
+
+		let pn = self.nextPnApp
+		let pkt = try BuildProtectedPacket(
+			.OneRtt,
+			self.remoteCid.AsSlice(),
+			[],
+			[],
+			pn,
+			self.recovery.LargestAcked(.ApplicationData),
+			self.keyPhase,
+			appKeys,
+			payload.AsSlice(),
+			0,
+		)
+		if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
+			self.amplificationBlocks += 1
+			return .Ok(.None)
+		}
+		self.nextPnApp += 1u64
+		if !self.addressValidated {
+			self.bytesSentBeforeValidation += pkt.Len()
+		}
+		self.recovery.OnPacketSent(SentPacketInfo{
+			space: .ApplicationData
+			pn: pn
+			sentAtMs: nowMs
+			sentBytes: pkt.Len()
+			ackEliciting: ackEliciting
+			inFlight: ackEliciting
+			payloadFrames: frames
+		})
+		if self.state == .Closing {
+			self.state = .Closed
+		}
+		.Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
+	}
+}
+
+/// Deterministic in-memory `QuicUdpTransport` simulator supporting packet loss (permille),
+/// packet reordering, and NAT rebinding for zero-flakiness Sans-IO tests.
+pub struct MemoryLossyTransport {
+	pub localAddr: String
+	pub lossPermille: I64
+	pub reorderEvery: I64
+	pub droppedCount: I64
+	pub sentCount: I64
+	rng: U64
+	inbox: List[OutboundDatagram]
+	outbox: List[OutboundDatagram]
+	delayed: ?OutboundDatagram
+}
+
+def MemoryLossyTransport {
+	pub fun New(localAddr: String, lossPermille: I64, reorderEvery: I64, seed: U64) -> MemoryLossyTransport {
+		MemoryLossyTransport{
+			localAddr: localAddr
+			lossPermille: lossPermille
+			reorderEvery: reorderEvery
+			droppedCount: 0
+			sentCount: 0
+			rng: if seed == 0u64 { 0x13579BDFu64 } else { seed }
+			inbox: []
+			outbox: []
+			delayed: .None
+		}
+	}
+
+	/// Simulates a NAT rebinding by changing this endpoint's apparent source address.
+	pub fun RebindLocalAddr(var self, newLocalAddr: String) {
+		self.localAddr = newLocalAddr
+	}
+
+	/// Delivers a datagram into this endpoint's receive queue.
+	pub fun Deliver(var self, fromAddr: String, data: Slice[U8]) {
+		self.inbox.Push(OutboundDatagram{ peerAddr: fromAddr; bytes: CopyBytes(data) })
+	}
+
+	/// Drains outbound datagrams (subject to simulated loss/reordering) into `peer.inbox`.
+	pub fun FlushToPeer(var self, var peer: MemoryLossyTransport) {
+		var i: I64 = 0
+		for i < self.outbox.Len() {
+			let d = self.outbox[i]
+			self.rng = self.rng * 6364136223846793005u64 + 1442695040888963407u64
+			let roll = ((self.rng >> 33u64) % 1000u64) as I64
+			if self.lossPermille > 0 && roll < self.lossPermille {
+				self.droppedCount += 1
+				i += 1
+				continue
+			}
+			if self.reorderEvery > 0 && (i + 1) % self.reorderEvery == 0 && self.delayed.IsNone() {
+				self.delayed = .Some(d)
+				i += 1
+				continue
+			}
+			peer.Deliver(self.localAddr, d.bytes.AsSlice())
+			if let .Some(prev) = self.delayed {
+				peer.Deliver(self.localAddr, prev.bytes.AsSlice())
+				self.delayed = .None
+			}
+			i += 1
+		}
+		self.outbox.Clear()
+		if let .Some(prev) = self.delayed {
+			peer.Deliver(self.localAddr, prev.bytes.AsSlice())
+			self.delayed = .None
+		}
+	}
+}
+
+def MemoryLossyTransport: QuicUdpTransport {
+	pub fun SendTo(var self, data: Slice[U8], peerAddr: String) -> I64 ! QuicError {
+		self.sentCount += 1
+		self.outbox.Push(OutboundDatagram{ peerAddr: peerAddr; bytes: CopyBytes(data) })
+		.Ok(data.Len())
+	}
+
+	pub fun RecvFrom(var self, buf: List[U8], maxBytes: I64) -> ?struct(I64, String) ! QuicError {
+		if self.inbox.Len() == 0 {
+			return .Ok(.None)
+		}
+		let d = self.inbox[0]
+		let next: List[OutboundDatagram] = []
+		var i: I64 = 1
+		for i < self.inbox.Len() {
+			next.Push(self.inbox[i])
+			i += 1
+		}
+		self.inbox = next
+		let take = if d.bytes.Len() <= maxBytes {
+			d.bytes.Len()
+		} else {
+			maxBytes
+		}
+		buf.AppendSlice(d.bytes.AsSlice()[0..take])
+		.Ok(.Some(.(take, d.peerAddr)))
+	}
+}
