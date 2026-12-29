@@ -1,0 +1,305 @@
+//! Official RFC 9001 Appendix A Golden Test Vectors (A.1 Keys, A.2 Client Initial,
+//! A.3 Server Initial, A.4 Retry Integrity Tag, and A.5 ChaCha20-Poly1305 Short Header + Key Update).
+
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Test
+pub fun TestRfc9001AppendixA1InitialSecretsExact(t: ^testing.Test) {
+	// Verify QUIC v1 Initial Salt constant matches RFC 9001 §5.2 exactly
+	t.Equal(bytes.HexEncodeSlice(QuicV1InitialSalt().AsSlice()), "38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+
+	// RFC 9001 Appendix A.1 DCID = 0x8394c8f03e515708
+	let dcid = HexBytes("8394c8f03e515708")
+	let kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+
+	// Exact byte-for-byte match of initial_secret, client_initial_secret, server_initial_secret
+	t.Equal(
+		bytes.HexEncodeSlice(kp.initialSecret.AsSlice()),
+		"7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44",
+	)
+	t.Equal(
+		bytes.HexEncodeSlice(kp.clientKeys.secret.AsSlice()),
+		"c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea",
+	)
+	t.Equal(
+		bytes.HexEncodeSlice(kp.serverKeys.secret.AsSlice()),
+		"3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b",
+	)
+
+	// Exact client Initial key / iv / hp
+	t.Equal(bytes.HexEncodeSlice(kp.clientKeys.key.AsSlice()), "1f369613dd76d5467730efcbe3b1a22d")
+	t.Equal(bytes.HexEncodeSlice(kp.clientKeys.iv.AsSlice()), "fa044b2f42a3fd3b46fb255c")
+	t.Equal(bytes.HexEncodeSlice(kp.clientKeys.hp.AsSlice()), "9f50449e04a0e810283a1e9933adedd2")
+
+	// Exact server Initial key / iv / hp
+	t.Equal(bytes.HexEncodeSlice(kp.serverKeys.key.AsSlice()), "cf3a5331653c364c88f0f379b6067e37")
+	t.Equal(bytes.HexEncodeSlice(kp.serverKeys.iv.AsSlice()), "0ac1493ca1905853b0bba03e")
+	t.Equal(bytes.HexEncodeSlice(kp.serverKeys.hp.AsSlice()), "c206b8d9b9f0f37644430b490eeaa314")
+}
+
+@Test
+pub fun TestRfc9001AppendixA2ClientInitialExact(t: ^testing.Test) {
+	let dcid = HexBytes("8394c8f03e515708")
+	let kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+
+	// Exact RFC 9001 Appendix A.2 CRYPTO frame (245 bytes) + zero PADDING to 1162-byte plaintext
+	let cryptoFrameHex = "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868" +
+		"04fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578" +
+		"616d706c652e636f6dff01000100000a00080006001d00170018001000070005" +
+		"04616c706e000500050100000000003300260024001d00209370b2c9caa47fba" +
+		"baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400" +
+		"0d0010000e0403050306030203080408050806002d00020101001c0002400100" +
+		"3900320408ffffffffffffffff05048000ffff07048000ffff08011001048000" +
+		"75300901100f088394c8f03e51570806048000ffff"
+	let payload = HexBytes(cryptoFrameHex)
+	t.Equal(payload.Len(), 245)
+	for payload.Len() < 1162 {
+		payload.Push(0x00u8)
+	}
+
+	// Exact RFC 9001 A.2 unprotected header (22 bytes, PN=2 encoded in 4 bytes)
+	let unprotHdr = HexBytes("c300000001088394c8f03e5157080000449e00000002")
+	t.Equal(unprotHdr.Len(), 22)
+
+	// Exact RFC 9001 A.2 expected 1200-byte protected packet
+	let expectedPktHex = "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11" +
+		"d242b123dc9bd8bab936b47d92ec356c0bab7df5976d27cd449f63300099f399" +
+		"1c260ec4c60d17b31f8429157bb35a1282a643a8d2262cad67500cadb8e7378c" +
+		"8eb7539ec4d4905fed1bee1fc8aafba17c750e2c7ace01e6005f80fcb7df6212" +
+		"30c83711b39343fa028cea7f7fb5ff89eac2308249a02252155e2347b63d58c5" +
+		"457afd84d05dfffdb20392844ae812154682e9cf012f9021a6f0be17ddd0c208" +
+		"4dce25ff9b06cde535d0f920a2db1bf362c23e596d11a4f5a6cf3948838a3aec" +
+		"4e15daf8500a6ef69ec4e3feb6b1d98e610ac8b7ec3faf6ad760b7bad1db4ba3" +
+		"485e8a94dc250ae3fdb41ed15fb6a8e5eba0fc3dd60bc8e30c5c4287e53805db" +
+		"059ae0648db2f64264ed5e39be2e20d82df566da8dd5998ccabdae053060ae6c" +
+		"7b4378e846d29f37ed7b4ea9ec5d82e7961b7f25a9323851f681d582363aa5f8" +
+		"9937f5a67258bf63ad6f1a0b1d96dbd4faddfcefc5266ba6611722395c906556" +
+		"be52afe3f565636ad1b17d508b73d8743eeb524be22b3dcbc2c7468d54119c74" +
+		"68449a13d8e3b95811a198f3491de3e7fe942b330407abf82a4ed7c1b311663a" +
+		"c69890f4157015853d91e923037c227a33cdd5ec281ca3f79c44546b9d90ca00" +
+		"f064c99e3dd97911d39fe9c5d0b23a229a234cb36186c4819e8b9c5927726632" +
+		"291d6a418211cc2962e20fe47feb3edf330f2c603a9d48c0fcb5699dbfe58964" +
+		"25c5bac4aee82e57a85aaf4e2513e4f05796b07ba2ee47d80506f8d2c25e50fd" +
+		"14de71e6c418559302f939b0e1abd576f279c4b2e0feb85c1f28ff18f58891ff" +
+		"ef132eef2fa09346aee33c28eb130ff28f5b766953334113211996d20011a198" +
+		"e3fc433f9f2541010ae17c1bf202580f6047472fb36857fe843b19f5984009dd" +
+		"c324044e847a4f4a0ab34f719595de37252d6235365e9b84392b061085349d73" +
+		"203a4a13e96f5432ec0fd4a1ee65accdd5e3904df54c1da510b0ff20dcc0c77f" +
+		"cb2c0e0eb605cb0504db87632cf3d8b4dae6e705769d1de354270123cb11450e" +
+		"fc60ac47683d7b8d0f811365565fd98c4c8eb936bcab8d069fc33bd801b03ade" +
+		"a2e1fbc5aa463d08ca19896d2bf59a071b851e6c239052172f296bfb5e724047" +
+		"90a2181014f3b94a4e97d117b438130368cc39dbb2d198065ae3986547926cd2" +
+		"162f40a29f0c3c8745c0f50fba3852e566d44575c29d39a03f0cda721984b6f4" +
+		"40591f355e12d439ff150aab7613499dbd49adabc8676eef023b15b65bfc5ca0" +
+		"6948109f23f350db82123535eb8a7433bdabcb909271a6ecbcb58b936a88cd4e" +
+		"8f2e6ff5800175f113253d8fa9ca8885c2f552e657dc603f252e1a8e308f76f0" +
+		"be79e2fb8f5d5fbbe2e30ecadd220723c8c0aea8078cdfcb3868263ff8f09400" +
+		"54da48781893a7e49ad5aff4af300cd804a6b6279ab3ff3afb64491c85194aab" +
+		"760d58a606654f9f4400e8b38591356fbf6425aca26dc85244259ff2b19c41b9" +
+		"f96f3ca9ec1dde434da7d2d392b905ddf3d1f9af93d1af5950bd493f5aa731b4" +
+		"056df31bd267b6b90a079831aaf579be0a39013137aac6d404f518cfd4684064" +
+		"7e78bfe706ca4cf5e9c5453e9f7cfd2b8b4c8d169a44e55c88d4a9a7f9474241" +
+		"e221af44860018ab0856972e194cd934"
+	let expectedPkt = HexBytes(expectedPktHex)
+	t.Equal(expectedPkt.Len(), 1200)
+
+	// 1. Encrypt + apply header protection and verify exact byte-for-byte match
+	let built = List[U8].WithCapacity(1200)
+	built.AppendSlice(unprotHdr.AsSlice())
+	t.AssertOk(kp.clientKeys.SealInto(built, 2u64, payload.AsSlice(), unprotHdr.AsSlice()))
+	// Check sample and mask before applying HP
+	t.Equal(bytes.HexEncodeSlice(built.AsSlice()[22..38]), "d1b1c98dd7689fb8ec11d242b123dc9b")
+	let mask = t.AssertOk(kp.clientKeys.ComputeHeaderMask(built.AsSlice()[22..38]))
+	t.Equal(bytes.HexEncodeSlice(mask.AsSlice()), "437b9aec36")
+	t.AssertOk(kp.clientKeys.ApplyHeaderProtection(built, 18, 4))
+	t.Equal(built.Len(), 1200)
+	t.Equal(bytes.HexEncodeSlice(built.AsSlice()), expectedPktHex)
+
+	// 2. Decrypt + unprotect the official RFC 9001 A.2 packet and verify frames
+	let unp = t.AssertOk(UnprotectPacket(expectedPkt.AsSlice(), 0, -1, kp.clientKeys))
+	t.Equal(unp.packetNumber, 2u64)
+	t.Equal(unp.consumedBytes, 1200)
+	t.Equal(unp.payload.Len(), 1162)
+	t.Assert(SlicesEq(unp.payload.AsSlice(), payload.AsSlice()))
+
+	let frames = t.AssertOk(DecodeFrames(unp.payload.AsSlice()))
+	t.Equal(frames.Len(), 2)
+	match frames[0] {
+		.Crypto(off, data) => {
+			t.Equal(off, 0u64)
+			t.Equal(data.Len(), 241)
+		}
+		_ => t.Fail("expected CRYPTO frame first in RFC 9001 A.2")
+	}
+	match frames[1] {
+		.Padding(cnt) => t.Equal(cnt, 917)
+		_ => t.Fail("expected PADDING frame second in RFC 9001 A.2")
+	}
+}
+
+@Test
+pub fun TestRfc9001AppendixA3ServerInitialExact(t: ^testing.Test) {
+	let dcid = HexBytes("8394c8f03e515708")
+	let kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+
+	// Exact RFC 9001 Appendix A.3 payload (ACK + CRYPTO, 99 bytes)
+	let payloadHex = "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739" +
+		"88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94" +
+		"0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00" + "020304"
+	let payload = HexBytes(payloadHex)
+	t.Equal(payload.Len(), 99)
+
+	// Exact RFC 9001 A.3 unprotected header (20 bytes, PN=1 encoded in 2 bytes at offset 18)
+	let unprotHdr = HexBytes("c1000000010008f067a5502a4262b50040750001")
+	t.Equal(unprotHdr.Len(), 20)
+
+	// Exact RFC 9001 A.3 expected 135-byte protected packet
+	let expectedPktHex = "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a" +
+		"5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3" +
+		"dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84" +
+		"022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4" + "2158407dd074ee"
+	let expectedPkt = HexBytes(expectedPktHex)
+	t.Equal(expectedPkt.Len(), 135)
+
+	// 1. Encrypt + apply header protection and verify exact byte-for-byte match
+	let built = List[U8].WithCapacity(135)
+	built.AppendSlice(unprotHdr.AsSlice())
+	t.AssertOk(kp.serverKeys.SealInto(built, 1u64, payload.AsSlice(), unprotHdr.AsSlice()))
+	// Sample starts at pnOffset + 4 = 18 + 4 = 22
+	t.Equal(bytes.HexEncodeSlice(built.AsSlice()[22..38]), "2cd0991cd25b0aac406a5816b6394100")
+	let mask = t.AssertOk(kp.serverKeys.ComputeHeaderMask(built.AsSlice()[22..38]))
+	t.Equal(bytes.HexEncodeSlice(mask.AsSlice()), "2ec0d8356a")
+	t.AssertOk(kp.serverKeys.ApplyHeaderProtection(built, 18, 2))
+	t.Equal(built.Len(), 135)
+	t.Equal(bytes.HexEncodeSlice(built.AsSlice()), expectedPktHex)
+
+	// 2. Decrypt + unprotect the official RFC 9001 A.3 packet and verify ACK + CRYPTO frames
+	let unp = t.AssertOk(UnprotectPacket(expectedPkt.AsSlice(), 0, -1, kp.serverKeys))
+	t.Equal(unp.packetNumber, 1u64)
+	t.Equal(unp.consumedBytes, 135)
+	t.Equal(bytes.HexEncodeSlice(unp.header.scid.AsSlice()), "f067a5502a4262b5")
+	t.Assert(SlicesEq(unp.payload.AsSlice(), payload.AsSlice()))
+
+	let frames = t.AssertOk(DecodeFrames(unp.payload.AsSlice()))
+	t.Equal(frames.Len(), 2)
+	match frames[0] {
+		.Ack(la, ad, ranges) => {
+			t.Equal(la, 0u64)
+			t.Equal(ad, 0u64)
+			t.Equal(ranges.Len(), 1)
+			t.Equal(ranges[0].smallest, 0u64)
+			t.Equal(ranges[0].largest, 0u64)
+		}
+		_ => t.Fail("expected ACK frame first in RFC 9001 A.3")
+	}
+	match frames[1] {
+		.Crypto(off, data) => {
+			t.Equal(off, 0u64)
+			t.Equal(data.Len(), 90)
+		}
+		_ => t.Fail("expected CRYPTO frame second in RFC 9001 A.3")
+	}
+}
+
+@Test
+pub fun TestRfc9001AppendixA4RetryIntegrityTagExactAndTamper(t: ^testing.Test) {
+	// Official RFC 9001 Appendix A.4 Retry packet
+	let origDcid = HexBytes("8394c8f03e515708")
+	let retryHex = "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba"
+	let retryPkt = HexBytes(retryHex)
+	let retryBody = retryPkt.AsSlice()[0..retryPkt.Len() - QUIC_AEAD_TAG_LEN]
+
+	// Exact RFC 9001 A.4 16-byte Retry Integrity Tag match
+	let tag = t.AssertOk(ComputeRetryIntegrityTag(origDcid.AsSlice(), retryBody))
+	t.Equal(bytes.HexEncodeSlice(tag.AsSlice()), "04a265ba2eff4d829058fb3f0f2496ba")
+	t.Assert(VerifyRetryIntegrityTag(origDcid.AsSlice(), retryPkt.AsSlice()))
+
+	// Full parse + verify recovers exact SCID and ASCII token "token"
+	let parsed = t.AssertOk(ParseAndVerifyRetryPacket(retryPkt.AsSlice(), origDcid.AsSlice()))
+	t.Equal(parsed.version, QUIC_VERSION_1)
+	t.Equal(parsed.dcid.Len(), 0)
+	t.Equal(bytes.HexEncodeSlice(parsed.scid.AsSlice()), "f067a5502a4262b5")
+	t.Equal(BytesToString(parsed.token.AsSlice()), "token")
+	t.Equal(bytes.HexEncodeSlice(parsed.integrityTag.AsSlice()), "04a265ba2eff4d829058fb3f0f2496ba")
+
+	// 1-bit tamper on EVERY single byte of the Retry packet must fail verification
+	var i: I64 = 0
+	for i < retryPkt.Len() {
+		let mutated = CopyBytes(retryPkt.AsSlice())
+		mutated[i] = mutated[i] ^ 0x01u8
+		t.Assert(!VerifyRetryIntegrityTag(origDcid.AsSlice(), mutated.AsSlice()))
+		t.Assert(ParseAndVerifyRetryPacket(mutated.AsSlice(), origDcid.AsSlice()).IsErr())
+		i += 1
+	}
+
+	// 1-bit tamper on Original DCID must also fail verification
+	let badOdcid = CopyBytes(origDcid.AsSlice())
+	badOdcid[0] = badOdcid[0] ^ 0x80u8
+	t.Assert(!VerifyRetryIntegrityTag(badOdcid.AsSlice(), retryPkt.AsSlice()))
+	t.Assert(ParseAndVerifyRetryPacket(retryPkt.AsSlice(), badOdcid.AsSlice()).IsErr())
+}
+
+@Test
+pub fun TestRfc9001AppendixA5ChaCha20ShortHeaderAndKeyUpdateExact(t: ^testing.Test) {
+	// Official RFC 9001 Appendix A.5 ChaCha20-Poly1305 Short Header vector
+	let secret = HexBytes("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+	let keys = t.AssertOk(DerivePacketKeys(.ChaCha20Poly1305Sha256, secret))
+
+	t.Equal(
+		bytes.HexEncodeSlice(keys.key.AsSlice()),
+		"c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8",
+	)
+	t.Equal(bytes.HexEncodeSlice(keys.iv.AsSlice()), "e0459b3474bdd0e44a41c144")
+	t.Equal(bytes.HexEncodeSlice(keys.hp.AsSlice()), "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+
+	// RFC 9001 A.5 `quic ku` next key generation secret
+	let nextGen = t.AssertOk(keys.NextGeneration())
+	t.Equal(
+		bytes.HexEncodeSlice(nextGen.secret.AsSlice()),
+		"1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9",
+	)
+
+	let pn: U64 = 654360564u64
+	let nonce = keys.ComputeNonce(pn)
+	t.Equal(bytes.HexEncodeSlice(nonce.AsSlice()), "e0459b3474bdd0e46d417eb0")
+
+	let sample = HexBytes("5e5cd55c41f69080575d7999c25a5bfb")
+	let mask = t.AssertOk(keys.ComputeHeaderMask(sample.AsSlice()))
+	t.Equal(bytes.HexEncodeSlice(mask.AsSlice()), "aefefe7d03")
+
+	// BuildProtectedPacket with largestAcked producing 3-byte PN (numUnacked = 40000 in [32768, 8388608))
+	let pingPt: Array[U8, 1] = [0x01u8]
+	let emptyDcid: List[U8] = []
+	let built = t.AssertOk(BuildProtectedPacket(
+		.OneRtt,
+		emptyDcid.AsSlice(),
+		emptyDcid.AsSlice(),
+		emptyDcid.AsSlice(),
+		pn,
+		(pn - 40_000u64) as I64,
+		false,
+		keys,
+		pingPt.AsSlice(),
+		0,
+	))
+	t.Equal(built.Len(), 21)
+	t.Equal(bytes.HexEncodeSlice(built.AsSlice()), "4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+
+	// UnprotectPacket + UnprotectPacketInto exact match
+	let unp = t.AssertOk(UnprotectPacket(built.AsSlice(), 0, (pn - 1u64) as I64, keys))
+	t.Equal(unp.packetNumber, pn)
+	t.Equal(unp.payload.Len(), 1)
+	t.Equal(unp.payload[0], 0x01u8)
+
+	let work = List[U8].WithCapacity(64)
+	let outPt = List[U8].WithCapacity(64)
+	let res = t.AssertOk(UnprotectPacketInto(work, outPt, built.AsSlice(), 0, (pn - 1u64) as I64, keys))
+	t.Equal(res.0, pn)
+	t.Equal(res.1, false)
+	t.Equal(res.2, 21)
+	t.Equal(outPt.Len(), 1)
+	t.Equal(outPt[0], 0x01u8)
+}

@@ -85,11 +85,18 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 	}
 	let iv = match tls.HkdfExpandLabel(alg, secret, "quic iv", emptyCtx, 12) {
 		.Ok(v) => v
-		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		.Err(e) => {
+			crypto.Zeroize(key.AsSlice())
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
 	}
 	let hp = match tls.HkdfExpandLabel(alg, secret, "quic hp", emptyCtx, klen) {
 		.Ok(v) => v
-		.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		.Err(e) => {
+			crypto.Zeroize(key.AsSlice())
+			crypto.Zeroize(iv.AsSlice())
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
 	}
 	var aesOpt: ?crypto.AesGcm = .None
 	var ccOpt: ?crypto.ChaCha20Poly1305 = .None
@@ -99,7 +106,12 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 		.Aes128GcmSha256 => {
 			let g = match crypto.AesGcm.New128(key.AsSlice()) {
 				.Ok(c) => c
-				.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				.Err(e) => {
+					crypto.Zeroize(key.AsSlice())
+					crypto.Zeroize(iv.AsSlice())
+					crypto.Zeroize(hp.AsSlice())
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
 			}
 			aesOpt = .Some(g)
 			let sched = ExpandAesKeyHp(hp.AsSlice())
@@ -109,7 +121,12 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 		.Aes256GcmSha384 => {
 			let g = match crypto.AesGcm.New256(key.AsSlice()) {
 				.Ok(c) => c
-				.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				.Err(e) => {
+					crypto.Zeroize(key.AsSlice())
+					crypto.Zeroize(iv.AsSlice())
+					crypto.Zeroize(hp.AsSlice())
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
 			}
 			aesOpt = .Some(g)
 			let sched = ExpandAesKeyHp(hp.AsSlice())
@@ -119,7 +136,12 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 		.ChaCha20Poly1305Sha256 => {
 			let c = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
 				.Ok(v) => v
-				.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				.Err(e) => {
+					crypto.Zeroize(key.AsSlice())
+					crypto.Zeroize(iv.AsSlice())
+					crypto.Zeroize(hp.AsSlice())
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
 			}
 			ccOpt = .Some(c)
 		}
@@ -144,6 +166,15 @@ pub struct InitialKeyPair {
 	pub serverKeys: QuicPacketKeys
 }
 
+def InitialKeyPair {
+	/// Volatile-zeroizes the initial secret and both client and server packet key schedules.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.initialSecret.AsSlice())
+		self.clientKeys.Zeroize()
+		self.serverKeys.Zeroize()
+	}
+}
+
 /// Derives RFC 9001 §5.2 QUIC v1 Initial client and server packet protection keys from `dcid`.
 pub fun DeriveInitialKeyPair(dcid: Slice[U8]) -> InitialKeyPair ! QuicError {
 	let dcidList = List[U8].WithCapacity(dcid.Len())
@@ -164,6 +195,28 @@ pub fun DeriveInitialKeyPair(dcid: Slice[U8]) -> InitialKeyPair ! QuicError {
 }
 
 def QuicPacketKeys {
+	/// Volatile-zeroizes all secret key material, IVs, header-protection keys/round keys, and AEAD state.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.secret.AsSlice())
+		crypto.Zeroize(self.key.AsSlice())
+		crypto.Zeroize(self.iv.AsSlice())
+		crypto.Zeroize(self.hp.AsSlice())
+		crypto.Zeroize(self.hpRoundKeys.AsSlice())
+		self.hpNr = 0
+		if let .Some(g) = self.aesGcm {
+			var gm = g
+			gm.Zeroize()
+			self.aesGcm = .Some(gm)
+			self.aesGcm = .None
+		}
+		if let .Some(c) = self.chacha {
+			var cm = c
+			cm.Zeroize()
+			self.chacha = .Some(cm)
+			self.chacha = .None
+		}
+	}
+
 	/// Derives the next 1-RTT key generation using RFC 9001 §6 `quic ku` label.
 	pub fun NextGeneration(self) -> QuicPacketKeys ! QuicError {
 		let alg = self.suite.HashAlg()
@@ -339,6 +392,11 @@ pub struct RetryTokenCodec {
 def RetryTokenCodec {
 	pub fun New(secretKey: Array[U8, 32]) -> RetryTokenCodec {
 		RetryTokenCodec{ secretKey: secretKey }
+	}
+
+	/// Volatile-zeroizes the HMAC Retry token secret key.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.secretKey.AsSlice())
 	}
 
 	/// Issues a compact signed Retry token binding `peerAddr`, `origDcid`, and `issuedAtMs`.
@@ -563,6 +621,13 @@ fun ComputeChaCha20HpMask(hpKey: Slice[U8], sample: Slice[U8]) -> Array[U8, 5] {
 	}
 	let out0 = w[0] + init[0]
 	let out1 = w[1] + init[1]
+	// Scrub ChaCha20 state containing header protection key words
+	var z: I64 = 0
+	for z < 16 {
+		init[z] = 0u32
+		w[z] = 0u32
+		z += 1
+	}
 	[
 		(out0 & 0xFFu32) as U8,
 		((out0 >> 8u32) & 0xFFu32) as U8,

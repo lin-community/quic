@@ -12,6 +12,8 @@ import std.time
 const QUIC_UDP_BATCH_SIZE: I64 = 16
 const QUIC_UDP_MAX_DATAGRAM: I64 = 2048
 
+let gClientSeedSeq: atomic.U64 = atomic.U64.New(1u64)
+
 /// Native UDP socket adapter implementing `QuicUdpTransport` and `QuicBatchUdpTransport`
 /// backed by `Lin 0.22.0-rc.1` `std.net.UdpSocket` batch (`sendmmsg`/`recvmmsg`) and GSO/GRO APIs.
 pub struct NativeUdpTransport {
@@ -257,6 +259,8 @@ pub struct H3Server {
 	config: QuicConfig
 	handler: (H3Request) -> H3Response
 	stopped: ^atomic.Bool
+	started: ^atomic.Bool = box atomic.Bool.New(false)
+	done: ^atomic.Bool = box atomic.Bool.New(false)
 }
 
 def H3Server {
@@ -268,6 +272,8 @@ def H3Server {
 			config: cfg
 			handler: handler
 			stopped: box atomic.Bool.New(false)
+			started: box atomic.Bool.New(false)
+			done: box atomic.Bool.New(false)
 		})
 	}
 
@@ -276,20 +282,35 @@ def H3Server {
 	}
 
 	pub fun StartBackground(self) {
+		(*self.started).Store(true)
 		let srv = self
 		_ = spawn { srv.ServeLoop() }
 	}
 
 	pub fun Shutdown(self) {
 		(*self.stopped).Store(true)
-		var tr = self.transport
-		tr.Close()
+		if (*self.started).Load() {
+			// Wait cleanly for ServeLoop to observe `stopped`, zeroize connections, and close the socket.
+			var waits: I64 = 0
+			for !(*self.done).Load() && waits < 500 {
+				time.Sleep(time.Duration.FromMillis(2))
+				waits += 1
+			}
+		} else {
+			var tr = self.transport
+			tr.Close()
+		}
 	}
 
 	pub fun ServeLoop(self) {
 		var tr = self.transport
+		defer {
+			tr.Close()
+			(*self.done).Store(true)
+		}
 		let conns = Map[String, ^QuicConnection].New()
 		let h3s = Map[String, ^H3Connection].New()
+		let peerKeys: List[String] = []
 		let rxBufs = MakeQuicRxBatchBufs(QUIC_UDP_BATCH_SIZE, QUIC_UDP_MAX_DATAGRAM)
 		let senders = List[String].WithCapacity(QUIC_UDP_BATCH_SIZE)
 		let txBatch = List[OutboundDatagram].WithCapacity(32)
@@ -326,6 +347,7 @@ def H3Server {
 								let b = box nc
 								conns.Set(peer, b)
 								h3s.Set(peer, box H3Connection.New(H3Settings.Default()))
+								peerKeys.Push(peer)
 								b
 							}
 							.Err(_) => continue
@@ -375,6 +397,14 @@ def H3Server {
 				_ = tr.SendToBatch(txBatch.AsSlice())
 			}
 		}
+		// Zeroize all remaining connection secrets on server shutdown
+		var ki: I64 = 0
+		for ki < peerKeys.Len() {
+			if let .Some(cb) = conns.Get(peerKeys[ki]) {
+				(*cb).ZeroizeSecrets()
+			}
+			ki += 1
+		}
 	}
 }
 
@@ -390,7 +420,9 @@ def H3Client {
 	pub fun Connect(serverAddr: String, cfg: QuicConfig) -> H3Client ! QuicError {
 		let tr = try NativeUdpTransport.Bind("127.0.0.1:0", 50)
 		let now0 = time.SystemTime.Now().UnixMillis()
-		let conn = try QuicConnection.NewClient(serverAddr, cfg, (now0 as U64) ^ 0xA5A5u64)
+		let seq = gClientSeedSeq.FetchAdd(1u64)
+		let seed = (now0 as U64) ^ seq * 0x9E3779B97F4A7C15u64 ^ 0xA5A5u64
+		let conn = try QuicConnection.NewClient(serverAddr, cfg, seed)
 		let h3 = H3Connection.New(H3Settings.Default())
 		let cli = H3Client{ transport: tr; conn: box conn; h3: box h3 }
 		try cli.DriveHandshake(3000)
@@ -494,6 +526,7 @@ def H3Client {
 		if let .Ok(.Some(d)) = (*self.conn).PollTransmit(nowMs) {
 			_ = tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
 		}
+		(*self.conn).ZeroizeSecrets()
 		tr.Close()
 	}
 }

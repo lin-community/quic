@@ -1,0 +1,672 @@
+//! Security, DoS Torture, Volatile Secret Zeroization, Anti-Amplification Boundary,
+//! 62-bit Varint Boundary, and Concurrent Loopback `--race` Stress Tests for `quic`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.crypto
+import std.testing
+
+fun IsAllZero(s: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s[i] != 0u8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+pub fun TestVolatileSecretZeroizationLifecycle(t: ^testing.Test) {
+	// 1. Direct QuicPacketKeys / InitialKeyPair / RetryTokenCodec Zeroize
+	let dcid = HexBytes("8394c8f03e515708")
+	var kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+	t.Assert(!IsAllZero(kp.initialSecret.AsSlice()))
+	t.Assert(!IsAllZero(kp.clientKeys.secret.AsSlice()))
+	t.Assert(!IsAllZero(kp.clientKeys.key.AsSlice()))
+	t.Assert(!IsAllZero(kp.clientKeys.iv.AsSlice()))
+	t.Assert(!IsAllZero(kp.clientKeys.hp.AsSlice()))
+
+	kp.Zeroize()
+	t.Assert(IsAllZero(kp.initialSecret.AsSlice()))
+	t.Assert(IsAllZero(kp.clientKeys.secret.AsSlice()))
+	t.Assert(IsAllZero(kp.clientKeys.key.AsSlice()))
+	t.Assert(IsAllZero(kp.clientKeys.iv.AsSlice()))
+	t.Assert(IsAllZero(kp.clientKeys.hp.AsSlice()))
+	t.Assert(IsAllZero(kp.serverKeys.secret.AsSlice()))
+	t.Assert(IsAllZero(kp.serverKeys.key.AsSlice()))
+	t.Assert(IsAllZero(kp.serverKeys.iv.AsSlice()))
+	t.Assert(IsAllZero(kp.serverKeys.hp.AsSlice()))
+
+	var ccKeys = t.AssertOk(DerivePacketKeys(.ChaCha20Poly1305Sha256, CopyBytes(MakeSeed32(5u8).AsSlice())))
+	t.Assert(!IsAllZero(ccKeys.key.AsSlice()))
+	ccKeys.Zeroize()
+	t.Assert(IsAllZero(ccKeys.secret.AsSlice()))
+	t.Assert(IsAllZero(ccKeys.key.AsSlice()))
+	t.Assert(IsAllZero(ccKeys.iv.AsSlice()))
+	t.Assert(IsAllZero(ccKeys.hp.AsSlice()))
+
+	var codec = RetryTokenCodec.New(MakeSeed32(19u8))
+	codec.Zeroize()
+
+	// 2. QuicConnection lifecycle: Initial keys discarded after handshake, old 1-RTT keys zeroized on key update,
+	//    and all secrets zeroized on Close completion.
+	let srvSeed = MakeSeed32(31u8)
+	let retrySec = MakeSeed32(32u8)
+	let srvCfg = QuicConfig.DefaultServer(srvSeed, retrySec)
+	var cliCfg = QuicConfig.DefaultClient("zeroize.local")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = t.AssertOk(QuicConnection.NewClient("10.2.0.1:443", cliCfg, 4101u64))
+	var srv = t.AssertOk(QuicConnection.NewServer("10.2.0.2:41000", srvCfg, 4102u64))
+	var cliTr = MemoryLossyTransport.New("10.2.0.2:41000", 0, 0, 21u64)
+	var srvTr = MemoryLossyTransport.New("10.2.0.1:443", 0, 0, 22u64)
+
+	t.AssertOk(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 8, 1000))
+	t.Assert(cli.IsEstablished() && srv.IsEstablished())
+	// Initial keys must have been discarded & zeroized after handshake completion
+	t.Assert(cli.initialClientKeys.IsNone() && cli.initialServerKeys.IsNone())
+	t.Assert(srv.initialClientKeys.IsNone() && srv.initialServerKeys.IsNone())
+	// Client received HandshakeDone -> Handshake keys discarded & zeroized
+	t.Assert(cli.hsClientKeys.IsNone() && cli.hsServerKeys.IsNone())
+
+	// Capture references to old 1-RTT secret Lists before TriggerKeyUpdate on both endpoints
+	let oldCliSec = match cli.appClientKeys {
+		.Some(k) => k.secret
+		.None => {
+			t.Fail("expected client 1-RTT keys")
+			return
+		}
+	}
+	let oldSrvSec = match srv.appServerKeys {
+		.Some(k) => k.secret
+		.None => {
+			t.Fail("expected server 1-RTT keys")
+			return
+		}
+	}
+	t.Assert(!IsAllZero(oldCliSec.AsSlice()))
+	t.Assert(!IsAllZero(oldSrvSec.AsSlice()))
+	t.AssertOk(cli.TriggerKeyUpdate())
+	t.AssertOk(srv.TriggerKeyUpdate())
+	t.Assert(IsAllZero(oldCliSec.AsSlice()))
+	t.Assert(IsAllZero(oldSrvSec.AsSlice()))
+
+	// Capture current 1-RTT secret Lists before Close
+	let curCliSec = match cli.appClientKeys {
+		.Some(k) => k.secret
+		.None => {
+			t.Fail("expected updated client 1-RTT keys")
+			return
+		}
+	}
+	let curSrvSec = match srv.appServerKeys {
+		.Some(k) => k.secret
+		.None => {
+			t.Fail("expected server 1-RTT keys")
+			return
+		}
+	}
+	t.Assert(!IsAllZero(curCliSec.AsSlice()))
+	t.Assert(!IsAllZero(curSrvSec.AsSlice()))
+
+	// Close client -> transmits CONNECTION_CLOSE -> transitions to Closed -> zeroizes all secrets
+	cli.Close(true, H3_NO_ERROR, "done")
+	let closeDgram = t.AssertOk(cli.PollTransmit(2000))
+	t.Assert(closeDgram.IsSome())
+	t.Assert(cli.state == .Closed)
+	t.Assert(IsAllZero(curCliSec.AsSlice()))
+	t.Assert(IsAllZero(cli.localEcdhPriv.AsSlice()))
+	t.Assert(cli.appClientKeys.IsNone() && cli.appServerKeys.IsNone())
+
+	// Server receives CONNECTION_CLOSE -> transitions to Closed -> zeroizes all secrets
+	if let .Some(d) = closeDgram {
+		_ = t.AssertOk(srv.OnDatagramReceived(d.bytes.AsSlice(), "10.2.0.2:41000", 2010))
+	}
+	t.Assert(srv.state == .Closed)
+	t.Assert(IsAllZero(curSrvSec.AsSlice()))
+	t.Assert(IsAllZero(srv.localEcdhPriv.AsSlice()))
+	t.Assert(IsAllZero(srv.config.retrySecret.AsSlice()))
+	t.Assert(IsAllZero(srv.config.serverEd25519Seed.AsSlice()))
+	t.Assert(srv.appClientKeys.IsNone() && srv.appServerKeys.IsNone())
+}
+
+@Test
+pub fun TestAntiAmplification3xExactBoundaryAndResume(t: ^testing.Test) {
+	// Server WITHOUT Retry: address is unvalidated until Client Handshake packet arrives.
+	let srvSeed = MakeSeed32(51u8)
+	let srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(52u8))
+	var cliCfg = QuicConfig.DefaultClient("amp.local")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = t.AssertOk(QuicConnection.NewClient("10.3.0.1:443", cliCfg, 5101u64))
+	var srv = t.AssertOk(QuicConnection.NewServer("10.3.0.2:51000", srvCfg, 5102u64))
+
+	// Before receiving any bytes, budget is strictly 0
+	t.Equal(srv.RemainingAmplificationBudget(), 0)
+
+	// Client sends exact 1200-byte Initial datagram
+	let initOpt = t.AssertOk(cli.PollTransmit(1000))
+	let initDgram = match initOpt {
+		.Some(d) => d
+		.None => {
+			t.Fail("expected client Initial datagram")
+			return
+		}
+	}
+	t.Equal(initDgram.bytes.Len(), 1200)
+
+	_ = t.AssertOk(srv.OnDatagramReceived(initDgram.bytes.AsSlice(), "10.3.0.2:51000", 1005))
+	t.Assert(!srv.addressValidated)
+	t.Equal(srv.bytesRecvBeforeValidation, 1200)
+	t.Equal(srv.RemainingAmplificationBudget(), 3600)
+
+	// Force-tighten remaining budget to exact boundary: simulate server already sent 3550 bytes (50B remaining)
+	srv.bytesSentBeforeValidation = 3550
+	t.Equal(srv.RemainingAmplificationBudget(), 50)
+
+	// Server Initial (ServerHello) is > 50 bytes -> MUST be blocked by 3x limit and NOT drop pending crypto!
+	let blocked = t.AssertOk(srv.PollTransmit(1010))
+	t.Assert(blocked.IsNone())
+	t.Assert(srv.amplificationBlocks >= 1)
+	t.Equal(srv.bytesSentBeforeValidation, 3550)
+	t.Assert(srv.pendingCryptoInitial.Len() > 0)
+
+	// Even at exact budget - 1, MUST stay blocked; once client sends another 1200-byte datagram,
+	// budget increases by +3600 and the preserved Server Initial + Handshake transmit cleanly!
+	_ = t.AssertOk(srv.OnDatagramReceived(initDgram.bytes.AsSlice(), "10.3.0.2:51000", 1020))
+	t.Equal(srv.bytesRecvBeforeValidation, 2400)
+	t.Equal(srv.RemainingAmplificationBudget(), 2400 * 3 - 3550)
+
+	let srvInit = t.AssertOk(srv.PollTransmit(1025))
+	let srvHs = t.AssertOk(srv.PollTransmit(1025))
+	t.Assert(srvInit.IsSome())
+	t.Assert(srvHs.IsSome())
+	t.Assert(srv.bytesSentBeforeValidation <= srv.bytesRecvBeforeValidation * ANTI_AMPLIFICATION_FACTOR)
+
+	// Complete handshake to verify preserved crypto frames were intact
+	if let .Some(d1) = srvInit {
+		_ = t.AssertOk(cli.OnDatagramReceived(d1.bytes.AsSlice(), "10.3.0.1:443", 1030))
+	}
+	if let .Some(d2) = srvHs {
+		_ = t.AssertOk(cli.OnDatagramReceived(d2.bytes.AsSlice(), "10.3.0.1:443", 1030))
+	}
+	t.Assert(cli.IsEstablished())
+}
+
+@Test
+pub fun TestVarint62BitBoundariesNonMinimalAndTruncated(t: ^testing.Test) {
+	// Exact 62-bit RFC 9000 §16 boundary values and their expected minimal widths
+	let vals: List[U64] = [
+		0u64, 63u64, 64u64, 16_383u64, 16_384u64, 1_073_741_823u64, 1_073_741_824u64,
+		4_611_686_018_427_387_903u64,
+	]
+	let lens: List[I64] = [1, 1, 2, 2, 4, 4, 8, 8]
+	let buf = List[U8].WithCapacity(16)
+	var i: I64 = 0
+	for i < vals.Len() {
+		buf.Clear()
+		t.Equal(VarintEncodedLen(vals[i]), lens[i])
+		t.AssertOk(AppendVarint(buf, vals[i]))
+		t.Equal(buf.Len(), lens[i])
+		let d1 = t.AssertOk(DecodeVarint(buf.AsSlice(), 0))
+		t.Equal(d1.value, vals[i])
+		t.Equal(d1.nextOffset, lens[i])
+		let d2 = t.AssertOk(DecodeVarintMinimal(buf.AsSlice(), 0))
+		t.Equal(d2.value, vals[i])
+		t.Equal(d2.nextOffset, lens[i])
+		i += 1
+	}
+
+	// Out of range (> 2^62 - 1)
+	t.Equal(VarintEncodedLen(MAX_VARINT + 1u64), 0)
+	buf.Clear()
+	t.Assert(AppendVarint(buf, MAX_VARINT + 1u64).IsErr())
+
+	// Official RFC 9000 §16 wire examples (including non-minimal 2-byte 0x4025 == 37)
+	t.Equal(t.AssertOk(DecodeVarint(HexBytes("c2197c5eff14e88c").AsSlice(), 0)).value, 151_288_809_941_952_652u64)
+	t.Equal(t.AssertOk(DecodeVarint(HexBytes("9d7f3e7d").AsSlice(), 0)).value, 494_878_333u64)
+	t.Equal(t.AssertOk(DecodeVarint(HexBytes("7bbd").AsSlice(), 0)).value, 15_293u64)
+	t.Equal(t.AssertOk(DecodeVarint(HexBytes("25").AsSlice(), 0)).value, 37u64)
+	t.Equal(t.AssertOk(DecodeVarint(HexBytes("4025").AsSlice(), 0)).value, 37u64)
+
+	// Strict non-minimal encoding rejection fail-closed via DecodeVarintMinimal
+	t.Assert(DecodeVarintMinimal(HexBytes("4025").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarintMinimal(HexBytes("4000").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarintMinimal(HexBytes("80000000").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarintMinimal(HexBytes("80003fff").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarintMinimal(HexBytes("c000000000000000").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarintMinimal(HexBytes("c00000003fffffff").AsSlice(), 0).IsErr())
+
+	// Truncated varints at every prefix width + negative/OOB offsets fail closed
+	let empty: List[U8] = []
+	t.Assert(DecodeVarint(empty.AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarint(HexBytes("00").AsSlice(), -1).IsErr())
+	t.Assert(DecodeVarint(HexBytes("00").AsSlice(), 1).IsErr())
+	t.Assert(DecodeVarint(HexBytes("40").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarint(HexBytes("8000").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarint(HexBytes("800000").AsSlice(), 0).IsErr())
+	t.Assert(DecodeVarint(HexBytes("c0000000000000").AsSlice(), 0).IsErr())
+}
+
+@Test
+pub fun TestMalformedFramesOffsetOverflowAckAndReservedBitsTorture(t: ^testing.Test) {
+	// 1. STREAM frame offset + len > 2^62 - 1 (with LEN bit set)
+	let streamOverflowLen: List[U8] = []
+	streamOverflowLen.Push(0x0Eu8) // STREAM with OFF + LEN
+	t.AssertOk(AppendVarint(streamOverflowLen, 0u64)) // stream id = 0
+	t.AssertOk(AppendVarint(streamOverflowLen, MAX_VARINT)) // offset = 2^62 - 1
+	t.AssertOk(AppendVarint(streamOverflowLen, 1u64)) // len = 1 -> sum = 2^62 > MAX_VARINT
+	streamOverflowLen.Push(0x41u8)
+	t.Assert(DecodeFrames(streamOverflowLen.AsSlice()).IsErr())
+
+	// 2. STREAM frame offset + len > 2^62 - 1 (without LEN bit: consumes remaining payload)
+	let streamOverflowNoLen: List[U8] = []
+	streamOverflowNoLen.Push(0x0Cu8) // STREAM with OFF, no LEN
+	t.AssertOk(AppendVarint(streamOverflowNoLen, 0u64))
+	t.AssertOk(AppendVarint(streamOverflowNoLen, MAX_VARINT - 2u64))
+	streamOverflowNoLen.Push(0x41u8)
+	streamOverflowNoLen.Push(0x42u8)
+	streamOverflowNoLen.Push(0x43u8) // 3 bytes -> sum = MAX_VARINT + 1
+	t.Assert(DecodeFrames(streamOverflowNoLen.AsSlice()).IsErr())
+
+	// 3. CRYPTO frame offset + len > 2^62 - 1
+	let cryptoOverflow: List[U8] = []
+	cryptoOverflow.Push(0x06u8)
+	t.AssertOk(AppendVarint(cryptoOverflow, MAX_VARINT))
+	t.AssertOk(AppendVarint(cryptoOverflow, 1u64))
+	cryptoOverflow.Push(0x01u8)
+	t.Assert(DecodeFrames(cryptoOverflow.AsSlice()).IsErr())
+
+	// 4. Oversized STREAM/CRYPTO declared length bomb (MAX_VARINT on tiny buffer -> fail-closed before alloc)
+	let streamLenBomb: List[U8] = []
+	streamLenBomb.Push(0x0Au8) // STREAM with LEN
+	t.AssertOk(AppendVarint(streamLenBomb, 0u64))
+	t.AssertOk(AppendVarint(streamLenBomb, MAX_VARINT))
+	t.Assert(DecodeFrames(streamLenBomb.AsSlice()).IsErr())
+
+	let cryptoLenBomb: List[U8] = []
+	cryptoLenBomb.Push(0x06u8)
+	t.AssertOk(AppendVarint(cryptoLenBomb, 0u64))
+	t.AssertOk(AppendVarint(cryptoLenBomb, MAX_VARINT))
+	t.Assert(DecodeFrames(cryptoLenBomb.AsSlice()).IsErr())
+
+	// 5. Invalid ACK frames: gap > smallest, range len underflow, huge ACK range count bomb
+	// 5a. gap + 2 > smallest (largest=5, delay=0, count=1, firstRange=0 -> smallest=5; gap=4 -> step=6 > 5)
+	let badAckGap: Array[U8, 7] = [0x02u8, 0x05u8, 0x00u8, 0x01u8, 0x00u8, 0x04u8, 0x00u8]
+	t.Assert(DecodeFrames(badAckGap.AsSlice()).IsErr())
+
+	// 5b. huge ACK range count = MAX_VARINT -> rejected before loop/alloc
+	let ackCountBomb: List[U8] = []
+	ackCountBomb.Push(0x02u8)
+	t.AssertOk(AppendVarint(ackCountBomb, 100u64))
+	t.AssertOk(AppendVarint(ackCountBomb, 0u64))
+	t.AssertOk(AppendVarint(ackCountBomb, MAX_VARINT))
+	t.Assert(DecodeFrames(ackCountBomb.AsSlice()).IsErr())
+
+	// 5c. range len > lg (largest=10, delay=0, count=1, firstRange=0 -> smallest=10; gap=5 -> lg=3; rangeLen=5 > 3)
+	let badAckRangeLen: Array[U8, 7] = [0x02u8, 0x0Au8, 0x00u8, 0x01u8, 0x00u8, 0x05u8, 0x05u8]
+	t.Assert(DecodeFrames(badAckRangeLen.AsSlice()).IsErr())
+
+	// 6. Non-zero reserved bits in Short Header (0x18) and Long Header (0x0C) rejected with ERR_PROTOCOL_VIOLATION
+	let dcid = HexBytes("8394c8f03e515708")
+	let kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+	// Craft a Short Header packet with reserved bit 0x08 set, sealed validly so AEAD passes and reserved bit check triggers
+	let shortBadHdr = List[U8].WithCapacity(16)
+	shortBadHdr.Push(0x40u8 | 0x08u8) // fixed bit + reserved bit 0x08 + 1-byte PN
+	shortBadHdr.AppendSlice(dcid.AsSlice())
+	shortBadHdr.Push(0x01u8) // PN=1
+	let shortPkt = List[U8].WithCapacity(48)
+	shortPkt.AppendSlice(shortBadHdr.AsSlice())
+	let padPt: Array[U8, 4] = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+	t.AssertOk(kp.clientKeys.SealInto(shortPkt, 1u64, padPt.AsSlice(), shortBadHdr.AsSlice()))
+	t.AssertOk(kp.clientKeys.ApplyHeaderProtection(shortPkt, 1 + dcid.Len(), 1))
+	match UnprotectPacket(shortPkt.AsSlice(), dcid.Len(), 0, kp.clientKeys) {
+		.Ok(_) => t.Fail("expected non-zero Short Header reserved bits to be rejected")
+		.Err(e) => t.Equal(e.wireCode, ERR_PROTOCOL_VIOLATION)
+	}
+
+	// Craft a Long Header packet with reserved bit 0x04 set
+	let longBadHdr = List[U8].WithCapacity(32)
+	longBadHdr.Push(0xC0u8 | 0x04u8) // Initial + reserved bit 0x04 + 1-byte PN
+	AppendBeU32(longBadHdr, QUIC_VERSION_1)
+	longBadHdr.Push(dcid.Len() as U8)
+	longBadHdr.AppendSlice(dcid.AsSlice())
+	longBadHdr.Push(0u8) // empty SCID
+	longBadHdr.Push(0u8) // empty token
+	longBadHdr.Push(21u8) // len = 1 PN + 4 PT + 16 TAG = 21
+	let longPnOff = longBadHdr.Len()
+	longBadHdr.Push(0x01u8) // PN=1
+	let longPkt = List[U8].WithCapacity(64)
+	longPkt.AppendSlice(longBadHdr.AsSlice())
+	t.AssertOk(kp.clientKeys.SealInto(longPkt, 1u64, padPt.AsSlice(), longBadHdr.AsSlice()))
+	t.AssertOk(kp.clientKeys.ApplyHeaderProtection(longPkt, longPnOff, 1))
+	match UnprotectPacket(longPkt.AsSlice(), 0, 0, kp.clientKeys) {
+		.Ok(_) => t.Fail("expected non-zero Long Header reserved bits to be rejected")
+		.Err(e) => t.Equal(e.wireCode, ERR_PROTOCOL_VIOLATION)
+	}
+
+	// 7. QuicStreamState direct offset overflow guard
+	var st = QuicStreamState.New(0u64, MAX_VARINT, MAX_VARINT)
+	t.Assert(st.OnRecvData(MAX_VARINT, false, "a".Bytes()).IsErr())
+}
+
+@Test
+pub fun TestConnectionMigrationSpoofingCidLimitsAndStreamLimits(t: ^testing.Test) {
+	let srvSeed = MakeSeed32(71u8)
+	var srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(72u8))
+	srvCfg.initialMaxStreamsBidi = 2u64
+	srvCfg.initialMaxStreamsUni = 2u64
+	var cliCfg = QuicConfig.DefaultClient("bounds.local")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = t.AssertOk(QuicConnection.NewClient("10.4.0.1:443", cliCfg, 7101u64))
+	var srv = t.AssertOk(QuicConnection.NewServer("10.4.0.2:44000", srvCfg, 7102u64))
+	var cliTr = MemoryLossyTransport.New("10.4.0.2:44000", 0, 0, 31u64)
+	var srvTr = MemoryLossyTransport.New("10.4.0.1:443", 0, 0, 32u64)
+	t.AssertOk(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 8, 1000))
+	t.Assert(cli.IsEstablished() && srv.IsEstablished())
+
+	// 1. Forged 1-RTT packet from spoofed IP MUST NOT hijack server peerAddr or bump migrationCount
+	let forged = List[U8].WithCapacity(40)
+	forged.Push(0x40u8)
+	forged.AppendSlice(srv.localCid.AsSlice())
+	var fbi: I64 = 0
+	for fbi < 28 {
+		forged.Push(0xAAu8)
+		fbi += 1
+	}
+	t.Assert(srv.OnDatagramReceived(forged.AsSlice(), "203.0.113.250:9999", 1500).IsErr())
+	t.Equal(srv.peerAddr, "10.4.0.2:44000")
+	t.Equal(srv.migrationCount, 0)
+
+	// 2. Peer sending > MAX_ACTIVE_CONNECTION_IDS (8) active NEW_CONNECTION_ID frames -> ERR_CONNECTION_ID_LIMIT_ERROR
+	let cliAppKeys = match cli.appClientKeys {
+		.Some(k) => k
+		.None => {
+			t.Fail("missing client app keys")
+			return
+		}
+	}
+	let cidFrames = List[U8].WithCapacity(512)
+	var cidSeq: U64 = 1u64
+	for cidSeq <= MAX_ACTIVE_CONNECTION_IDS as U64 + 1u64 {
+		let cid: List[U8] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, cidSeq as U8]
+		var rtok: Array[U8, 16] = Array.Zero()
+		rtok[0] = cidSeq as U8
+		t.AssertOk(EncodeFrame(cidFrames, .NewConnectionId(cidSeq, 0u64, cid, rtok)))
+		cidSeq += 1u64
+	}
+	let cidBombPkt = t.AssertOk(BuildProtectedPacket(
+		.OneRtt,
+		srv.localCid.AsSlice(),
+		[],
+		[],
+		cli.nextPnApp + 10u64,
+		cli.recovery.LargestAcked(.ApplicationData),
+		cli.keyPhase,
+		cliAppKeys,
+		cidFrames.AsSlice(),
+		0,
+	))
+	match srv.OnDatagramReceived(cidBombPkt.AsSlice(), "10.4.0.2:44000", 1600) {
+		.Ok(_) => t.Fail("expected CID limit error")
+		.Err(e) => t.Equal(e.wireCode, ERR_CONNECTION_ID_LIMIT_ERROR)
+	}
+
+	// 3. Peer sending STREAM frame exceeding server's initialMaxStreamsBidi (2 -> allowed IDs 0, 4; ID 8 rejected)
+	let streamLimitPayload = List[U8].WithCapacity(32)
+	t.AssertOk(EncodeFrame(streamLimitPayload, .Stream(8u64, 0u64, true, CopyBytes("hi".Bytes()))))
+	let streamLimitPkt = t.AssertOk(BuildProtectedPacket(
+		.OneRtt,
+		srv.localCid.AsSlice(),
+		[],
+		[],
+		cli.nextPnApp + 11u64,
+		cli.recovery.LargestAcked(.ApplicationData),
+		cli.keyPhase,
+		cliAppKeys,
+		streamLimitPayload.AsSlice(),
+		0,
+	))
+	match srv.OnDatagramReceived(streamLimitPkt.AsSlice(), "10.4.0.2:44000", 1610) {
+		.Ok(_) => t.Fail("expected STREAM_LIMIT_ERROR")
+		.Err(e) => t.Equal(e.wireCode, ERR_STREAM_LIMIT_ERROR)
+	}
+
+	// 4. Server receiving HANDSHAKE_DONE from client -> ERR_PROTOCOL_VIOLATION
+	let hdPayload = List[U8].WithCapacity(8)
+	t.AssertOk(EncodeFrame(hdPayload, .HandshakeDone))
+	let hdPkt = t.AssertOk(BuildProtectedPacket(
+		.OneRtt,
+		srv.localCid.AsSlice(),
+		[],
+		[],
+		cli.nextPnApp + 12u64,
+		cli.recovery.LargestAcked(.ApplicationData),
+		cli.keyPhase,
+		cliAppKeys,
+		hdPayload.AsSlice(),
+		0,
+	))
+	match srv.OnDatagramReceived(hdPkt.AsSlice(), "10.4.0.2:44000", 1620) {
+		.Ok(_) => t.Fail("expected server HANDSHAKE_DONE rejection")
+		.Err(e) => t.Equal(e.wireCode, ERR_PROTOCOL_VIOLATION)
+	}
+}
+
+@Test
+pub fun TestQpackAndHttp3FrameBombDoSTorture(t: ^testing.Test) {
+	// 1. QPACK dynamic table capacity bombs
+	var dynTab = QpackDynamicTable.New(128)
+	t.Assert(dynTab.SetCapacity(-1).IsErr())
+	t.Assert(dynTab.SetCapacity(QPACK_MAX_TABLE_CAPACITY + 1).IsErr())
+	let clamped = QpackDynamicTable.New(999_999_999)
+	t.Equal(clamped.capacity, QPACK_MAX_TABLE_CAPACITY)
+
+	// 2. QPACK DecodePrefixInt 64-bit signed overflow bomb (all continuation bits set)
+	let intOverflow: Array[U8, 12] = [
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 0x00u8,
+		0x00u8,
+	]
+	t.Assert(DecodePrefixInt(intOverflow.AsSlice(), 0, 7).IsErr())
+
+	// 3. QPACK Huffman-flagged literal string bomb -> fail-closed before allocating
+	let huffBomb: Array[U8, 6] = [0x00u8, 0x00u8, 0x51u8, 0xFFu8, 0xFFu8, 0x01u8]
+	t.Assert(QpackDecodeHeaders(huffBomb.AsSlice(), dynTab).IsErr())
+
+	// 4. QPACK literal string length bomb (declared length > QPACK_MAX_FIELD_BYTES on tiny buffer)
+	let strLenBomb: Array[U8, 8] = [0x00u8, 0x00u8, 0x51u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0x0Fu8, 0x41u8]
+	t.Assert(QpackDecodeHeaders(strLenBomb.AsSlice(), dynTab).IsErr())
+
+	// 5. QPACK negative base (signBit=1 with RIC=0, deltaBase=0 -> base = -1)
+	let negBase: Array[U8, 3] = [0x00u8, 0x80u8, 0xC0u8]
+	t.Assert(QpackDecodeHeaders(negBase.AsSlice(), dynTab).IsErr())
+
+	// 6. QPACK encoded RIC > 2 * MaxEntries (capacity=128 -> maxEntries=4, fullRange=8, encRic=9)
+	let badRic: Array[U8, 3] = [0x09u8, 0x00u8, 0xC0u8]
+	t.Assert(QpackDecodeHeaders(badRic.AsSlice(), dynTab).IsErr())
+
+	// 7. QPACK excessive header count (> QPACK_MAX_HEADERS = 128)
+	let manyHdrs = List[U8].WithCapacity(140)
+	manyHdrs.Push(0x00u8)
+	manyHdrs.Push(0x00u8)
+	var hi: I64 = 0
+	for hi < QPACK_MAX_HEADERS + 2 {
+		manyHdrs.Push(0xD1u8) // static index 17 (:method GET)
+		hi += 1
+	}
+	t.Assert(QpackDecodeHeaders(manyHdrs.AsSlice(), dynTab).IsErr())
+
+	// 8. HTTP/3 frame bomb: declared DATA length = MAX_VARINT on 10-byte buffer -> fail-closed before alloc
+	let h3DataBomb: List[U8] = []
+	t.AssertOk(AppendVarint(h3DataBomb, H3_FRAME_DATA))
+	t.AssertOk(AppendVarint(h3DataBomb, MAX_VARINT))
+	t.Assert(DecodeH3Frame(h3DataBomb.AsSlice(), 0).IsErr())
+
+	// 9. HTTP/3 oversized HEADERS frame (> H3_MAX_HEADERS_FRAME_BYTES) -> fail-closed before alloc
+	let h3HdrBomb: List[U8] = []
+	t.AssertOk(AppendVarint(h3HdrBomb, H3_FRAME_HEADERS))
+	t.AssertOk(AppendVarint(h3HdrBomb, H3_MAX_HEADERS_FRAME_BYTES + 1u64))
+	t.Assert(DecodeH3Frame(h3HdrBomb.AsSlice(), 0).IsErr())
+
+	// 10. HTTP/3 duplicate SETTINGS identifier -> H3_SETTINGS_ERROR
+	let dupSettings: List[U8] = []
+	let sBody: List[U8] = []
+	t.AssertOk(AppendVarint(sBody, H3_SETTING_MAX_FIELD_SECTION_SIZE))
+	t.AssertOk(AppendVarint(sBody, 16384u64))
+	t.AssertOk(AppendVarint(sBody, H3_SETTING_MAX_FIELD_SECTION_SIZE))
+	t.AssertOk(AppendVarint(sBody, 32768u64))
+	t.AssertOk(AppendVarint(dupSettings, H3_FRAME_SETTINGS))
+	t.AssertOk(AppendVarint(dupSettings, sBody.Len() as U64))
+	dupSettings.AppendSlice(sBody.AsSlice())
+	match DecodeH3Frame(dupSettings.AsSlice(), 0) {
+		.Ok(_) => t.Fail("expected duplicate SETTINGS rejection")
+		.Err(e) => t.Equal(e.wireCode, H3_SETTINGS_ERROR)
+	}
+
+	// 11. HTTP/3 GOAWAY with trailing junk bytes -> H3_FRAME_ERROR
+	let badGoAway: Array[U8, 4] = [0x07u8, 0x02u8, 0x04u8, 0xFFu8]
+	match DecodeH3Frame(badGoAway.AsSlice(), 0) {
+		.Ok(_) => t.Fail("expected trailing-byte GOAWAY rejection")
+		.Err(e) => t.Equal(e.wireCode, H3_FRAME_ERROR)
+	}
+}
+
+@Test
+pub fun TestZeroAllocHotPathBuildAndUnprotectInto(t: ^testing.Test) {
+	let dcid = HexBytes("8394c8f03e515708")
+	let suites: List[QuicCipherSuite] = [
+		.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256,
+	]
+	let dst = List[U8].WithCapacity(1500)
+	let work = List[U8].WithCapacity(1500)
+	let outPt = List[U8].WithCapacity(1500)
+	let payload = List[U8].WithCapacity(256)
+	var pi: I64 = 0
+	for pi < 256 {
+		payload.Push((pi * 29 + 7 & 0xFF) as U8)
+		pi += 1
+	}
+
+	var si: I64 = 0
+	for si < suites.Len() {
+		let secLen = suites[si].HashAlg().DigestLen()
+		let sec = List[U8].WithCapacity(secLen)
+		var ki: I64 = 0
+		for ki < secLen {
+			sec.Push(((si + 1) * 19 + ki & 0xFF) as U8)
+			ki += 1
+		}
+		var keys = t.AssertOk(DerivePacketKeys(suites[si], sec))
+		var pn: U64 = 1u64
+		for pn <= 5u64 {
+			t.AssertOk(BuildProtectedPacketInto(
+				dst,
+				.OneRtt,
+				dcid.AsSlice(),
+				[],
+				[],
+				pn,
+				(pn - 1u64) as I64,
+				(pn & 1u64) == 1u64,
+				keys,
+				payload.AsSlice(),
+				0,
+			))
+			let res = t.AssertOk(UnprotectPacketInto(work, outPt, dst.AsSlice(), dcid.Len(), (pn - 1u64) as I64, keys))
+			t.Equal(res.0, pn)
+			t.Equal(res.1, (pn & 1u64) == 1u64)
+			t.Equal(res.2, dst.Len())
+			t.Assert(SlicesEq(outPt.AsSlice(), payload.AsSlice()))
+			pn += 1u64
+		}
+		keys.Zeroize()
+		si += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestConcurrentLoopbackHttp3RaceStress(t: ^testing.Test) {
+	let srvSeed = MakeSeed32(95u8)
+	var srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(96u8))
+	srvCfg.requireRetry = true
+
+	let srv = t.AssertOk(H3Server.Bind("127.0.0.1:0", srvCfg, (req: H3Request) => {
+		if req.method == "POST" {
+			return H3Response.Text(200, "post:" + req.path + ":" + BytesToString(req.body.AsSlice()))
+		}
+		H3Response.Text(200, "get:" + req.path)
+	}))
+	defer srv.Shutdown()
+	srv.StartBackground()
+
+	let addr = "127.0.0.1:" + (srv.Port() as I64).ToString()
+	let expectedPub = crypto.Ed25519PublicKey(srvSeed)
+	let workers: I64 = 4
+	let reqsPerWorker: I64 = 4
+	let okCount = box atomic.I64.New(0)
+	let failCount = box atomic.I64.New(0)
+	let handles: List[Task[Unit]] = []
+
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		let h = spawn {
+			var cliCfg = QuicConfig.DefaultClient("localhost")
+			cliCfg.expectedServerEd25519Pub = .Some(expectedPub)
+			let cli = match H3Client.Connect(addr, cliCfg) {
+				.Ok(c) => c
+				.Err(_) => {
+					_ = (*failCount).FetchAdd(1)
+					return
+				}
+			}
+			defer cli.Close()
+			var r: I64 = 0
+			for r < reqsPerWorker {
+				let path = "/w" + wid.ToString() + "/r" + r.ToString()
+				if r % 2 == 0 {
+					match cli.Request(H3Request.Get("localhost", path), 5000) {
+						.Ok(resp) => {
+							if resp.status == 200 && BytesToString(resp.body.AsSlice()) == "get:" + path {
+								_ = (*okCount).FetchAdd(1)
+							} else {
+								_ = (*failCount).FetchAdd(1)
+							}
+						}
+						.Err(_) => _ = (*failCount).FetchAdd(1)
+					}
+				} else {
+					let bodyStr = "payload-" + wid.ToString() + "-" + r.ToString()
+					match cli.Request(H3Request.Post("localhost", path, "text/plain", bodyStr.Bytes()), 5000) {
+						.Ok(resp) => {
+							if resp.status == 200 &&
+									BytesToString(resp.body.AsSlice()) == "post:" + path + ":" + bodyStr {
+								_ = (*okCount).FetchAdd(1)
+							} else {
+								_ = (*failCount).FetchAdd(1)
+							}
+						}
+						.Err(_) => _ = (*failCount).FetchAdd(1)
+					}
+				}
+				r += 1
+			}
+		}
+		handles.Push(h)
+		w += 1
+	}
+
+	var hi: I64 = 0
+	for hi < handles.Len() {
+		_ = handles[hi].Join()
+		hi += 1
+	}
+
+	t.Equal((*failCount).Load(), 0)
+	t.Equal((*okCount).Load(), workers * reqsPerWorker)
+}

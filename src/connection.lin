@@ -21,6 +21,9 @@ pub const DEFAULT_INITIAL_MAX_STREAMS_UNI: U64 = 64u64
 /// RFC 9000 §8.1 strict anti-amplification factor (`<= 3x` bytes sent prior to address validation).
 pub const ANTI_AMPLIFICATION_FACTOR: I64 = 3
 
+/// RFC 9000 §5.1.1 maximum active peer Connection IDs stored per connection (anti-DoS bound).
+pub const MAX_ACTIVE_CONNECTION_IDS: I64 = 8
+
 /// DIP transport contract decoupling Sans-IO `QuicConnection` from OS sockets (`std.net.UdpSocket`,
 /// in-memory lossy network simulators, or bare-metal NIC stacks).
 pub trait QuicUdpTransport {
@@ -124,6 +127,7 @@ pub struct QuicStreamState {
 	pub sendFin: Bool
 	pub sendResetCode: ?U64
 	pub recvOffset: U64
+	pub largestRecvOffset: U64 = 0u64
 	pub recvMaxData: U64
 	pub recvFinalSize: ?U64
 	pub recvFin: Bool
@@ -144,6 +148,7 @@ def QuicStreamState {
 			sendFin: false
 			sendResetCode: .None
 			recvOffset: 0u64
+			largestRecvOffset: 0u64
 			recvMaxData: recvMax
 			recvFinalSize: .None
 			recvFin: false
@@ -158,6 +163,9 @@ def QuicStreamState {
 
 	/// Inserts an incoming stream frame `(offset, fin, data)` with strict final-size and flow-control checks.
 	pub fun OnRecvData(var self, offset: U64, fin: Bool, data: Slice[U8]) -> Unit ! QuicError {
+		if offset > MAX_VARINT || data.Len() as U64 > MAX_VARINT - offset {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "stream offset + length exceeds 2^62 - 1"))
+		}
 		let endOff = offset + data.Len() as U64
 		if endOff > self.recvMaxData {
 			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "stream receive flow control limit exceeded"))
@@ -167,7 +175,13 @@ def QuicStreamState {
 				return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "conflicting stream final size"))
 			}
 		} else if fin {
+			if endOff < self.largestRecvOffset {
+				return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "stream final size smaller than received data"))
+			}
 			self.recvFinalSize = .Some(endOff)
+		}
+		if endOff > self.largestRecvOffset {
+			self.largestRecvOffset = endOff
 		}
 
 		if endOff <= self.recvOffset {
@@ -308,6 +322,8 @@ pub struct QuicConnection {
 	pub connSendData: U64
 	pub connRecvMaxData: U64
 	pub connRecvData: U64
+	pub peerMaxStreamsBidi: U64 = 100u64
+	pub peerMaxStreamsUni: U64 = 100u64
 	nextClientBidiId: U64
 	nextClientUniId: U64
 	nextServerBidiId: U64
@@ -317,6 +333,7 @@ pub struct QuicConnection {
 	// Connection Migration & CID pool
 	pub peerCids: List[PeerCidEntry]
 	pub localCidSeq: U64
+	largestRetirePriorTo: U64 = 0u64
 	pub pathValidation: PathValidationState
 	pub migrationCount: I64
 	pendingPathChallenge: ?Array[U8, 8]
@@ -480,6 +497,7 @@ def QuicConnection {
 		let ecdhPriv = DeterministicArray32(var rng)
 		let ecdhPub = crypto.X25519Basepoint(ecdhPriv)
 		let initKeys = try DeriveInitialKeyPair(origDcid.AsSlice())
+		crypto.Zeroize(initKeys.initialSecret.AsSlice())
 
 		var conn = QuicConnection{
 			role: .Client
@@ -525,6 +543,8 @@ def QuicConnection {
 			connSendData: 0u64
 			connRecvMaxData: cfg.initialMaxData
 			connRecvData: 0u64
+			peerMaxStreamsBidi: cfg.initialMaxStreamsBidi
+			peerMaxStreamsUni: cfg.initialMaxStreamsUni
 			nextClientBidiId: 0u64
 			nextClientUniId: 2u64
 			nextServerBidiId: 1u64
@@ -532,6 +552,7 @@ def QuicConnection {
 			streams: []
 			peerCids: []
 			localCidSeq: 0u64
+			largestRetirePriorTo: 0u64
 			pathValidation: PathValidationState{
 				candidateAddr: ""
 				challenge: Array.Zero()
@@ -609,6 +630,8 @@ def QuicConnection {
 			connSendData: 0u64
 			connRecvMaxData: cfg.initialMaxData
 			connRecvData: 0u64
+			peerMaxStreamsBidi: cfg.initialMaxStreamsBidi
+			peerMaxStreamsUni: cfg.initialMaxStreamsUni
 			nextClientBidiId: 0u64
 			nextClientUniId: 2u64
 			nextServerBidiId: 1u64
@@ -616,6 +639,7 @@ def QuicConnection {
 			streams: []
 			peerCids: []
 			localCidSeq: 0u64
+			largestRetirePriorTo: 0u64
 			pathValidation: PathValidationState{
 				candidateAddr: ""
 				challenge: Array.Zero()
@@ -656,13 +680,74 @@ def QuicConnection {
 		if self.addressValidated {
 			return 1_073_741_824
 		}
-		let limit = self.bytesRecvBeforeValidation * ANTI_AMPLIFICATION_FACTOR
+		let cappedRecv = if self.bytesRecvBeforeValidation > 350_000_000 {
+			350_000_000
+		} else {
+			self.bytesRecvBeforeValidation
+		}
+		let limit = cappedRecv * ANTI_AMPLIFICATION_FACTOR
 		let rem = limit - self.bytesSentBeforeValidation
 		if rem > 0 { rem } else { 0 }
 	}
 
 	pub fun IsEstablished(self) -> Bool {
 		self.state == .Established
+	}
+
+	/// Volatile-zeroizes and discards Initial packet protection keys (RFC 9001 §4.9.1).
+	pub fun DiscardInitialKeys(var self) {
+		if let .Some(ck) = self.initialClientKeys {
+			var ckm = ck
+			ckm.Zeroize()
+			self.initialClientKeys = .Some(ckm)
+			self.initialClientKeys = .None
+		}
+		if let .Some(sk) = self.initialServerKeys {
+			var skm = sk
+			skm.Zeroize()
+			self.initialServerKeys = .Some(skm)
+			self.initialServerKeys = .None
+		}
+	}
+
+	/// Volatile-zeroizes and discards Handshake packet protection keys (RFC 9001 §4.9.2).
+	pub fun DiscardHandshakeKeys(var self) {
+		if let .Some(ck) = self.hsClientKeys {
+			var ckm = ck
+			ckm.Zeroize()
+			self.hsClientKeys = .Some(ckm)
+			self.hsClientKeys = .None
+		}
+		if let .Some(sk) = self.hsServerKeys {
+			var skm = sk
+			skm.Zeroize()
+			self.hsServerKeys = .Some(skm)
+			self.hsServerKeys = .None
+		}
+	}
+
+	/// Volatile-zeroizes all cryptographic secrets held by this connection (Initial, Handshake,
+	/// 1-RTT packet keys, X25519 private key, Retry secret, Ed25519 seed, and handshake transcript).
+	pub fun ZeroizeSecrets(var self) {
+		self.DiscardInitialKeys()
+		self.DiscardHandshakeKeys()
+		if let .Some(ck) = self.appClientKeys {
+			var ckm = ck
+			ckm.Zeroize()
+			self.appClientKeys = .Some(ckm)
+			self.appClientKeys = .None
+		}
+		if let .Some(sk) = self.appServerKeys {
+			var skm = sk
+			skm.Zeroize()
+			self.appServerKeys = .Some(skm)
+			self.appServerKeys = .None
+		}
+		crypto.Zeroize(self.localEcdhPriv.AsSlice())
+		crypto.Zeroize(self.config.retrySecret.AsSlice())
+		crypto.Zeroize(self.config.serverEd25519Seed.AsSlice())
+		crypto.Zeroize(self.hsTranscript.AsSlice())
+		self.hsTranscript.Clear()
 	}
 
 	/// Opens a new local bidirectional (`0, 4, 8...` for client; `1, 5, 9...` for server) or unidirectional stream.
@@ -672,29 +757,66 @@ def QuicConnection {
 		}
 		let sid: U64 = match self.role {
 			.Client => if bidi {
-				let id = self.nextClientBidiId
-				self.nextClientBidiId += 4u64
-				id
+				self.nextClientBidiId
 			} else {
-				let id = self.nextClientUniId
-				self.nextClientUniId += 4u64
-				id
+				self.nextClientUniId
 			}
 			.Server => if bidi {
-				let id = self.nextServerBidiId
-				self.nextServerBidiId += 4u64
-				id
+				self.nextServerBidiId
 			} else {
-				let id = self.nextServerUniId
-				self.nextServerUniId += 4u64
-				id
+				self.nextServerUniId
 			}
 		}
 		if sid > MAX_STREAM_ID {
 			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
 		}
+		let ordinal = (sid >> 2u64) + 1u64
+		let maxAllowed = if bidi {
+			self.peerMaxStreamsBidi
+		} else {
+			self.peerMaxStreamsUni
+		}
+		if ordinal > maxAllowed {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "local stream limit exceeded"))
+		}
+		match self.role {
+			.Client => if bidi {
+				self.nextClientBidiId += 4u64
+			} else {
+				self.nextClientUniId += 4u64
+			}
+			.Server => if bidi {
+				self.nextServerBidiId += 4u64
+			} else {
+				self.nextServerUniId += 4u64
+			}
+		}
 		_ = self.EnsureStream(sid)
 		.Ok(sid)
+	}
+
+	fun CheckPeerStreamLimit(self, sid: U64) -> Unit ! QuicError {
+		if sid > MAX_STREAM_ID {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
+		}
+		let isServerInit = (sid & 1u64) != 0u64
+		let isPeerInit = match self.role {
+			.Client => isServerInit
+			.Server => !isServerInit
+		}
+		if isPeerInit {
+			let isUni = (sid & 2u64) != 0u64
+			let ordinal = (sid >> 2u64) + 1u64
+			let limit = if isUni {
+				self.config.initialMaxStreamsUni
+			} else {
+				self.config.initialMaxStreamsBidi
+			}
+			if ordinal > limit {
+				return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "peer stream ID exceeds MAX_STREAMS limit"))
+			}
+		}
+		.Ok(.())
 	}
 
 	fun FindStreamIndex(self, sid: U64) -> I64 {
@@ -829,17 +951,29 @@ def QuicConnection {
 		.Ok(.())
 	}
 
-	/// Initiates an RFC 9001 §6 1-RTT Key Update (`quic ku`).
+	/// Initiates an RFC 9001 §6 1-RTT Key Update (`quic ku`), volatile-zeroizing the retired key generation.
 	pub fun TriggerKeyUpdate(var self) -> Unit ! QuicError {
 		if self.state != .Established {
 			return .Err(QuicError.New(.CryptoFailed, ERR_KEY_UPDATE_ERROR, "key update requires established 1-RTT state"))
 		}
+		var nextCk: ?QuicPacketKeys = .None
+		var nextSk: ?QuicPacketKeys = .None
 		if let .Some(ck) = self.appClientKeys {
-			self.appClientKeys = .Some(try ck.NextGeneration())
+			nextCk = .Some(try ck.NextGeneration())
 		}
 		if let .Some(sk) = self.appServerKeys {
-			self.appServerKeys = .Some(try sk.NextGeneration())
+			nextSk = .Some(try sk.NextGeneration())
 		}
+		if let .Some(oldCk) = self.appClientKeys {
+			var ock = oldCk
+			ock.Zeroize()
+		}
+		if let .Some(oldSk) = self.appServerKeys {
+			var osk = oldSk
+			osk.Zeroize()
+		}
+		self.appClientKeys = nextCk
+		self.appServerKeys = nextSk
 		self.keyPhase = !self.keyPhase
 		.Ok(.())
 	}
@@ -863,9 +997,7 @@ def QuicConnection {
 		if raw.Len() < 2 {
 			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "datagram too short"))
 		}
-		if !self.addressValidated {
-			self.bytesRecvBeforeValidation += raw.Len()
-		}
+		var creditedRecv = false
 
 		// Handle coalesced packets within a single UDP datagram (RFC 9000 §12.2).
 		var off: I64 = 0
@@ -888,7 +1020,9 @@ def QuicConnection {
 				let retryPkt = try ParseAndVerifyRetryPacket(slice, self.origDcid.AsSlice())
 				self.remoteCid = CopyBytes(retryPkt.scid.AsSlice())
 				self.retryToken = CopyBytes(retryPkt.token.AsSlice())
+				self.DiscardInitialKeys()
 				let newInitKeys = try DeriveInitialKeyPair(self.remoteCid.AsSlice())
+				crypto.Zeroize(newInitKeys.initialSecret.AsSlice())
 				self.initialClientKeys = .Some(newInitKeys.clientKeys)
 				self.initialServerKeys = .Some(newInitKeys.serverKeys)
 				self.QueueClientHello()
@@ -904,8 +1038,13 @@ def QuicConnection {
 						"client Initial datagram must be >= 1200 bytes (RFC 9000 §14.1)",
 					))
 				}
+				if !creditedRecv && !self.addressValidated {
+					self.bytesRecvBeforeValidation += raw.Len()
+					creditedRecv = true
+				}
 				if self.config.requireRetry {
-					let codec = RetryTokenCodec.New(self.config.retrySecret)
+					var codec = RetryTokenCodec.New(self.config.retrySecret)
+					defer codec.Zeroize()
 					if hdr.token.Len() == 0 {
 						let tok = codec.Issue(fromAddr, hdr.dcid.AsSlice(), nowMs)
 						let retryBytes = try BuildRetryPacket(
@@ -940,23 +1079,13 @@ def QuicConnection {
 				self.remoteCid = CopyBytes(hdr.scid.AsSlice())
 				self.peerAddr = fromAddr
 				let initKeys = try DeriveInitialKeyPair(hdr.dcid.AsSlice())
+				crypto.Zeroize(initKeys.initialSecret.AsSlice())
 				self.initialClientKeys = .Some(initKeys.clientKeys)
 				self.initialServerKeys = .Some(initKeys.serverKeys)
 				self.state = .Handshaking
-			}
-
-			// Detect NAT rebinding / peer migration on established 1-RTT packets
-			if self.state == .Established && hdr.packetType == .OneRtt && fromAddr != self.peerAddr {
-				let chal = DeterministicArray8(var self.rngState)
-				self.pathValidation = PathValidationState{
-					candidateAddr: fromAddr
-					challenge: chal
-					pending: true
-					validated: false
-				}
-				self.pendingPathChallenge = .Some(chal)
-				self.peerAddr = fromAddr
-				self.migrationCount += 1
+			} else if !creditedRecv && !self.addressValidated {
+				self.bytesRecvBeforeValidation += raw.Len()
+				creditedRecv = true
 			}
 
 			// Select decryption keys and largest received PN for this packet space
@@ -992,6 +1121,28 @@ def QuicConnection {
 				.ApplicationData => self.largestRecvApp
 			}
 			let unp = try UnprotectPacket(slice, self.localCid.Len(), largestPn, rxKeys)
+			let frames = try DecodeFrames(unp.payload.AsSlice())
+
+			// Detect NAT rebinding / peer migration ONLY after AEAD authentication & frame decode succeed!
+			if self.state == .Established && hdr.packetType == .OneRtt && fromAddr != self.peerAddr {
+				let chal = DeterministicArray8(var self.rngState)
+				self.pathValidation = PathValidationState{
+					candidateAddr: fromAddr
+					challenge: chal
+					pending: true
+					validated: false
+				}
+				self.pendingPathChallenge = .Some(chal)
+				self.peerAddr = fromAddr
+				self.migrationCount += 1
+				// RFC 9000 §9.3.1: enforce 3x anti-amplification on unvalidated migrated peer address
+				if self.role == .Server {
+					self.addressValidated = false
+					self.bytesRecvBeforeValidation = raw.Len()
+					self.bytesSentBeforeValidation = 0
+				}
+			}
+
 			let pnI64 = unp.packetNumber as I64
 			match space {
 				.Initial => {
@@ -1006,9 +1157,10 @@ def QuicConnection {
 					if pnI64 > self.largestRecvHandshake {
 						self.largestRecvHandshake = pnI64
 					}
-					// Server validates client address upon receiving a valid Handshake packet (RFC 9000 §8.1).
+					// Server validates client address and discards Initial keys upon receiving a valid Handshake packet (RFC 9000 §8.1, RFC 9001 §4.9.1).
 					if self.role == .Server {
 						self.addressValidated = true
+						self.DiscardInitialKeys()
 					}
 				}
 				.ApplicationData => {
@@ -1019,11 +1171,33 @@ def QuicConnection {
 				}
 			}
 
-			let frames = try DecodeFrames(unp.payload.AsSlice())
 			var ackEliciting = false
 			var fi: I64 = 0
 			for fi < frames.Len() {
 				let f = frames[fi]
+				// RFC 9000 §12.4 Table 3: reject 1-RTT-only frames in Initial/Handshake packets.
+				if space != .ApplicationData {
+					match f {
+						.Padding(_) => {}
+						.Ping => {}
+						.Ack(_, _, _) => {}
+						.Crypto(_, _) => {}
+						.ConnectionClose(isApp, _, _, _) => {
+							if isApp {
+								return .Err(QuicError.New(
+									.ProtocolViolation,
+									ERR_PROTOCOL_VIOLATION,
+									"application CONNECTION_CLOSE forbidden in Initial/Handshake",
+								))
+							}
+						}
+						_ => return .Err(QuicError.New(
+							.ProtocolViolation,
+							ERR_PROTOCOL_VIOLATION,
+							"frame type forbidden in Initial/Handshake packet",
+						))
+					}
+				}
 				match f {
 					.Padding(_) => {}
 					.Ack(la, ad, ranges) => {
@@ -1055,21 +1229,25 @@ def QuicConnection {
 					}
 					.Stream(sid, soff, fin, data) => {
 						ackEliciting = true
-						if sid > MAX_STREAM_ID {
-							return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
+						try self.CheckPeerStreamLimit(sid)
+						let sidx = self.EnsureStream(sid)
+						var st = self.streams[sidx]
+						let prevLargest = st.largestRecvOffset
+						try st.OnRecvData(soff, fin, data.AsSlice())
+						let delta = if st.largestRecvOffset > prevLargest {
+							st.largestRecvOffset - prevLargest
+						} else {
+							0u64
 						}
-						if self.connRecvData + data.Len() as U64 > self.connRecvMaxData {
+						if delta > self.connRecvMaxData - self.connRecvData {
 							return .Err(QuicError.New(
 								.FlowControl,
 								ERR_FLOW_CONTROL_ERROR,
 								"connection receive flow control exceeded",
 							))
 						}
-						let sidx = self.EnsureStream(sid)
-						var st = self.streams[sidx]
-						try st.OnRecvData(soff, fin, data.AsSlice())
 						self.streams[sidx] = st
-						self.connRecvData += data.Len() as U64
+						self.connRecvData += delta
 					}
 					.MaxData(md) => {
 						ackEliciting = true
@@ -1079,6 +1257,7 @@ def QuicConnection {
 					}
 					.MaxStreamData(sid, md) => {
 						ackEliciting = true
+						try self.CheckPeerStreamLimit(sid)
 						let sidx = self.EnsureStream(sid)
 						var st = self.streams[sidx]
 						if md > st.sendMaxData {
@@ -1086,7 +1265,18 @@ def QuicConnection {
 							self.streams[sidx] = st
 						}
 					}
-					.MaxStreams(_, _) => ackEliciting = true
+					.MaxStreams(bidi, maxS) => {
+						ackEliciting = true
+						if bidi {
+							if maxS > self.peerMaxStreamsBidi {
+								self.peerMaxStreamsBidi = maxS
+							}
+						} else {
+							if maxS > self.peerMaxStreamsUni {
+								self.peerMaxStreamsUni = maxS
+							}
+						}
+					}
 					.DataBlocked(_) => {
 						ackEliciting = true
 						self.connRecvMaxData += self.config.initialMaxData
@@ -1094,6 +1284,7 @@ def QuicConnection {
 					}
 					.StreamDataBlocked(sid, _) => {
 						ackEliciting = true
+						try self.CheckPeerStreamLimit(sid)
 						let sidx = self.EnsureStream(sid)
 						var st = self.streams[sidx]
 						st.recvMaxData += self.config.initialMaxStreamData
@@ -1103,8 +1294,21 @@ def QuicConnection {
 					}
 					.ResetStream(sid, ec, fs) => {
 						ackEliciting = true
+						try self.CheckPeerStreamLimit(sid)
 						let sidx = self.EnsureStream(sid)
 						var st = self.streams[sidx]
+						if let .Some(existingFs) = st.recvFinalSize {
+							if existingFs != fs {
+								return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "RESET_STREAM conflicting final size"))
+							}
+						}
+						if fs < st.largestRecvOffset {
+							return .Err(QuicError.New(
+								.StreamState,
+								ERR_FINAL_SIZE_ERROR,
+								"RESET_STREAM final size below received offset",
+							))
+						}
 						st.recvResetCode = .Some(ec)
 						st.recvFinalSize = .Some(fs)
 						st.recvFin = true
@@ -1112,6 +1316,7 @@ def QuicConnection {
 					}
 					.StopSending(sid, ec) => {
 						ackEliciting = true
+						try self.CheckPeerStreamLimit(sid)
 						let sidx = self.EnsureStream(sid)
 						var st = self.streams[sidx]
 						st.stopSendingCode = .Some(ec)
@@ -1119,23 +1324,71 @@ def QuicConnection {
 					}
 					.NewConnectionId(seq, retirePriorTo, cid, rtok) => {
 						ackEliciting = true
-						self.peerCids.Push(PeerCidEntry{
-							seqNum: seq
-							cid: cid
-							resetToken: rtok
-							retired: false
-						})
+						if retirePriorTo > self.largestRetirePriorTo {
+							self.largestRetirePriorTo = retirePriorTo
+						}
+						// Check duplicate sequence number
+						var dupFound = false
 						var ci: I64 = 0
 						for ci < self.peerCids.Len() {
-							if self.peerCids[ci].seqNum < retirePriorTo {
-								var ent = self.peerCids[ci]
-								ent.retired = true
-								self.peerCids[ci] = ent
+							let existing = self.peerCids[ci]
+							if existing.seqNum == seq {
+								if !SlicesEq(existing.cid.AsSlice(), cid.AsSlice()) ||
+										!SlicesEq(existing.resetToken.AsSlice(), rtok.AsSlice()) {
+									return .Err(QuicError.New(
+										.ProtocolViolation,
+										ERR_PROTOCOL_VIOLATION,
+										"conflicting NEW_CONNECTION_ID for existing sequence",
+									))
+								}
+								dupFound = true
+								break
 							}
 							ci += 1
 						}
+						// Retire & prune entries with seqNum < largestRetirePriorTo
+						let kept: List[PeerCidEntry] = []
+						var activeCount: I64 = 0
+						var ri: I64 = 0
+						for ri < self.peerCids.Len() {
+							var ent = self.peerCids[ri]
+							if ent.seqNum < self.largestRetirePriorTo {
+								ent.retired = true
+							} else {
+								if !ent.retired {
+									activeCount += 1
+								}
+								kept.Push(ent)
+							}
+							ri += 1
+						}
+						self.peerCids = kept
+						if !dupFound && seq >= self.largestRetirePriorTo {
+							if activeCount + 1 > MAX_ACTIVE_CONNECTION_IDS {
+								return .Err(QuicError.New(
+									.ProtocolViolation,
+									ERR_CONNECTION_ID_LIMIT_ERROR,
+									"peer exceeded active_connection_id_limit",
+								))
+							}
+							self.peerCids.Push(PeerCidEntry{
+								seqNum: seq
+								cid: cid
+								resetToken: rtok
+								retired: false
+							})
+						}
 					}
-					.RetireConnectionId(_) => ackEliciting = true
+					.RetireConnectionId(seq) => {
+						ackEliciting = true
+						if seq > self.localCidSeq {
+							return .Err(QuicError.New(
+								.ProtocolViolation,
+								ERR_PROTOCOL_VIOLATION,
+								"RETIRE_CONNECTION_ID for unissued sequence",
+							))
+						}
+					}
 					.PathChallenge(chal) => {
 						ackEliciting = true
 						self.pendingPathResponse = .Some(chal)
@@ -1150,11 +1403,19 @@ def QuicConnection {
 						}
 					}
 					.HandshakeDone => {
+						if self.role == .Server {
+							return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "server received HANDSHAKE_DONE"))
+						}
 						ackEliciting = true
 						self.handshakeConfirmed = true
 						self.state = .Established
+						self.DiscardInitialKeys()
+						self.DiscardHandshakeKeys()
 					}
 					.NewToken(tok) => {
+						if self.role == .Server {
+							return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "server received NEW_TOKEN"))
+						}
 						ackEliciting = true
 						self.retryToken = tok
 					}
@@ -1162,6 +1423,7 @@ def QuicConnection {
 						self.closeErrorCode = ec
 						self.closeReason = reason
 						self.state = .Closed
+						self.ZeroizeSecrets()
 					}
 				}
 				fi += 1
@@ -1182,7 +1444,9 @@ def QuicConnection {
 		let alg = self.config.cipherSuite.HashAlg()
 		let emptySalt: List[U8] = []
 		let ssList = CopyBytes(sharedSecret.AsSlice())
+		defer crypto.Zeroize(ssList.AsSlice())
 		let hsSecret = tls.HkdfExtract(alg, emptySalt, ssList)
+		defer crypto.Zeroize(hsSecret.AsSlice())
 		let th = tls.HashDigest(alg, self.hsTranscript)
 
 		let cHs = match tls.HkdfExpandLabel(alg, hsSecret, "c hs traffic", th, alg.DigestLen()) {
@@ -1222,6 +1486,10 @@ def QuicConnection {
 			off += 3 + mlen
 
 			if mtype == QTLS_CLIENT_HELLO && self.role == .Server && space == .Initial {
+				if self.hsServerKeys.IsSome() {
+					// Duplicate / retransmitted ClientHello: ignore cleanly without corrupting transcript.
+					continue
+				}
 				if body.Len() < 34 {
 					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed ClientHello"))
 				}
@@ -1250,6 +1518,7 @@ def QuicConnection {
 					.Ok(s) => s
 					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
 				}
+				defer crypto.Zeroize(shared.AsSlice())
 				try self.DeriveHandshakeAndAppKeys(shared)
 
 				// Build Server CertificateVerify (Ed25519 over transcript hash) + Finished in Handshake space
@@ -1278,6 +1547,10 @@ def QuicConnection {
 				self.pendingCryptoHandshake.AppendSlice(cvMsg.AsSlice())
 				self.pendingCryptoHandshake.AppendSlice(finMsg.AsSlice())
 			} else if mtype == QTLS_SERVER_HELLO && self.role == .Client && space == .Initial {
+				if self.hsClientKeys.IsSome() {
+					// Duplicate / retransmitted ServerHello: ignore cleanly.
+					continue
+				}
 				if body.Len() < 33 {
 					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed ServerHello"))
 				}
@@ -1295,6 +1568,7 @@ def QuicConnection {
 					.Ok(s) => s
 					.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
 				}
+				defer crypto.Zeroize(shared.AsSlice())
 				try self.DeriveHandshakeAndAppKeys(shared)
 			} else if mtype == QTLS_SERVER_CERT_VERIFY && self.role == .Client && space == .Handshake {
 				if body.Len() != 96 {
@@ -1352,6 +1626,7 @@ def QuicConnection {
 				let cFinMsg = EncodeQtlsMsg(QTLS_FINISHED, cFin.AsSlice())
 				self.pendingCryptoHandshake.AppendSlice(cFinMsg.AsSlice())
 				self.state = .Established
+				self.DiscardInitialKeys()
 			} else if mtype == QTLS_FINISHED && self.role == .Server && space == .Handshake {
 				let alg = self.config.cipherSuite.HashAlg()
 				let thCli = tls.HashDigest(alg, self.hsTranscript)
@@ -1411,21 +1686,20 @@ def QuicConnection {
 			if let .Some(keys) = keysOpt {
 				let frames: List[QuicFrame] = []
 				let payload = List[U8].WithCapacity(256)
-				if self.needAckInitial && self.largestRecvInitial >= 0 {
+				let sendAck = self.needAckInitial && self.largestRecvInitial >= 0
+				if sendAck {
 					let la = self.largestRecvInitial as U64
 					let f = QuicFrame.Ack(la, 0u64, [AckRange{ smallest: 0u64; largest: la }])
 					try EncodeFrame(payload, f)
 					frames.Push(f)
-					self.needAckInitial = false
 				}
+				let sendCrypto = self.pendingCryptoInitial.Len() > 0
 				var ackEliciting = false
-				if self.pendingCryptoInitial.Len() > 0 {
+				if sendCrypto {
 					let cdata = CopyBytes(self.pendingCryptoInitial.AsSlice())
 					let f = QuicFrame.Crypto(0u64, cdata)
 					try EncodeFrame(payload, f)
 					frames.Push(f)
-					self.pendingCryptoInitial.Clear()
-					self.sentClientInitial = true
 					ackEliciting = true
 				}
 				let minLen = if self.role == .Client {
@@ -1449,6 +1723,13 @@ def QuicConnection {
 				if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
 					self.amplificationBlocks += 1
 					return .Ok(.None)
+				}
+				if sendAck {
+					self.needAckInitial = false
+				}
+				if sendCrypto {
+					self.pendingCryptoInitial.Clear()
+					self.sentClientInitial = true
 				}
 				self.nextPnInitial += 1u64
 				if !self.addressValidated {
@@ -1477,20 +1758,20 @@ def QuicConnection {
 			if let .Some(keys) = keysOpt {
 				let frames: List[QuicFrame] = []
 				let payload = List[U8].WithCapacity(256)
-				if self.needAckHandshake && self.largestRecvHandshake >= 0 {
+				let sendAck = self.needAckHandshake && self.largestRecvHandshake >= 0
+				if sendAck {
 					let la = self.largestRecvHandshake as U64
 					let f = QuicFrame.Ack(la, 0u64, [AckRange{ smallest: 0u64; largest: la }])
 					try EncodeFrame(payload, f)
 					frames.Push(f)
-					self.needAckHandshake = false
 				}
+				let sendCrypto = self.pendingCryptoHandshake.Len() > 0
 				var ackEliciting = false
-				if self.pendingCryptoHandshake.Len() > 0 {
+				if sendCrypto {
 					let cdata = CopyBytes(self.pendingCryptoHandshake.AsSlice())
 					let f = QuicFrame.Crypto(0u64, cdata)
 					try EncodeFrame(payload, f)
 					frames.Push(f)
-					self.pendingCryptoHandshake.Clear()
 					ackEliciting = true
 				}
 				let pn = self.nextPnHandshake
@@ -1509,6 +1790,12 @@ def QuicConnection {
 				if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
 					self.amplificationBlocks += 1
 					return .Ok(.None)
+				}
+				if sendAck {
+					self.needAckHandshake = false
+				}
+				if sendCrypto {
+					self.pendingCryptoHandshake.Clear()
 				}
 				self.nextPnHandshake += 1u64
 				if !self.addressValidated {
@@ -1538,9 +1825,27 @@ def QuicConnection {
 			.None => return .Ok(.None)
 		}
 
+		// Determine max payload budget respecting anti-amplification before mutating pending queues.
+		let ampBudget = self.RemainingAmplificationBudget()
+		let overheadEst = 1 + self.remoteCid.Len() + 4 + QUIC_AEAD_TAG_LEN
+		if !self.addressValidated && ampBudget <= overheadEst {
+			self.amplificationBlocks += 1
+			return .Ok(.None)
+		}
+		let maxPayloadBudget = if !self.addressValidated && ampBudget - overheadEst < 1100 {
+			ampBudget - overheadEst
+		} else {
+			1100
+		}
+
 		let frames: List[QuicFrame] = []
 		let payload = List[U8].WithCapacity(1200)
 		var ackEliciting = false
+		var clearNeedAck = false
+		var clearPathChal = false
+		var clearPathResp = false
+		var ctrlConsumed: I64 = 0
+		var retxConsumed: I64 = 0
 
 		if self.needAckApp && self.largestRecvApp >= 0 {
 			let ranges = BuildSelectiveAckRanges(self.recvPnsApp)
@@ -1549,66 +1854,76 @@ def QuicConnection {
 				try EncodeFrame(payload, f)
 				frames.Push(f)
 			}
-			self.needAckApp = false
+			clearNeedAck = true
 		}
 		if let .Some(chal) = self.pendingPathChallenge {
-			let f = QuicFrame.PathChallenge(chal)
-			try EncodeFrame(payload, f)
-			frames.Push(f)
-			self.pendingPathChallenge = .None
-			ackEliciting = true
+			if payload.Len() + 9 <= maxPayloadBudget {
+				let f = QuicFrame.PathChallenge(chal)
+				try EncodeFrame(payload, f)
+				frames.Push(f)
+				clearPathChal = true
+				ackEliciting = true
+			}
 		}
 		if let .Some(resp) = self.pendingPathResponse {
-			let f = QuicFrame.PathResponse(resp)
-			try EncodeFrame(payload, f)
-			frames.Push(f)
-			self.pendingPathResponse = .None
-			ackEliciting = true
+			if payload.Len() + 9 <= maxPayloadBudget {
+				let f = QuicFrame.PathResponse(resp)
+				try EncodeFrame(payload, f)
+				frames.Push(f)
+				clearPathResp = true
+				ackEliciting = true
+			}
 		}
 
-		// Flush control frames
+		// Stage control frames without discarding unconsumed ones
+		let ctrlBudget = if maxPayloadBudget < 1000 {
+			maxPayloadBudget
+		} else {
+			1000
+		}
 		if self.pendingControlFrames.Len() > 0 {
-			let nextCtrl: List[QuicFrame] = []
 			var ci: I64 = 0
-			for ci < self.pendingControlFrames.Len() {
-				if payload.Len() < 1000 {
-					let cf = self.pendingControlFrames[ci]
-					try EncodeFrame(payload, cf)
-					frames.Push(cf)
-					ackEliciting = true
-				} else {
-					nextCtrl.Push(self.pendingControlFrames[ci])
-				}
+			for ci < self.pendingControlFrames.Len() && payload.Len() < ctrlBudget {
+				let cf = self.pendingControlFrames[ci]
+				try EncodeFrame(payload, cf)
+				frames.Push(cf)
+				ackEliciting = true
+				ctrlConsumed += 1
 				ci += 1
 			}
-			self.pendingControlFrames = nextCtrl
 		}
 
-		// Flush retransmissions first
+		// Stage retransmissions without discarding unconsumed ones
+		let retxBudget = if maxPayloadBudget < 1050 {
+			maxPayloadBudget
+		} else {
+			1050
+		}
 		if self.pendingRetransmitApp.Len() > 0 && self.recovery.cc.AvailableWindow() > 0 {
-			let nextRetx: List[QuicFrame] = []
 			var ri: I64 = 0
-			for ri < self.pendingRetransmitApp.Len() {
-				if payload.Len() < 1050 {
-					let rf = self.pendingRetransmitApp[ri]
-					try EncodeFrame(payload, rf)
-					frames.Push(rf)
-					ackEliciting = true
-				} else {
-					nextRetx.Push(self.pendingRetransmitApp[ri])
-				}
+			for ri < self.pendingRetransmitApp.Len() && payload.Len() < retxBudget {
+				let rf = self.pendingRetransmitApp[ri]
+				try EncodeFrame(payload, rf)
+				frames.Push(rf)
+				ackEliciting = true
+				retxConsumed += 1
 				ri += 1
 			}
-			self.pendingRetransmitApp = nextRetx
 		}
 
-		// Flush pending stream writes respecting CWND & MTU (1100B payload budget per datagram)
+		// Stage stream writes (commit only after anti-amplification check passes)
+		let stagedStreamIdx: List[I64] = []
+		let stagedStreamTake: List[I64] = []
+		let stagedStreamFin: List[Bool] = []
 		if self.state == .Established && self.recovery.cc.AvailableWindow() > 0 {
 			var si: I64 = 0
-			for si < self.streams.Len() && payload.Len() < 1050 {
-				var st = self.streams[si]
+			for si < self.streams.Len() && payload.Len() < retxBudget {
+				let st = self.streams[si]
 				if st.pendingWrite.Len() > 0 || (st.pendingWriteFin && !st.sendFin) {
-					let room = 1100 - payload.Len()
+					let room = maxPayloadBudget - payload.Len()
+					if room <= 0 {
+						break
+					}
 					let take = if st.pendingWrite.Len() <= room {
 						st.pendingWrite.Len()
 					} else {
@@ -1622,20 +1937,9 @@ def QuicConnection {
 					let sf = QuicFrame.Stream(st.id, st.sendOffset, isFin, chunk)
 					try EncodeFrame(payload, sf)
 					frames.Push(sf)
-					st.sendOffset += take as U64
-					self.connSendData += take as U64
-					if take == st.pendingWrite.Len() {
-						st.pendingWrite.Clear()
-					} else {
-						let rem = List[U8].WithCapacity(st.pendingWrite.Len() - take)
-						rem.AppendSlice(st.pendingWrite.AsSlice()[take..st.pendingWrite.Len()])
-						st.pendingWrite = rem
-					}
-					if isFin {
-						st.sendFin = true
-						st.pendingWriteFin = false
-					}
-					self.streams[si] = st
+					stagedStreamIdx.Push(si)
+					stagedStreamTake.Push(take)
+					stagedStreamFin.Push(isFin)
 					ackEliciting = true
 				}
 				si += 1
@@ -1663,6 +1967,58 @@ def QuicConnection {
 			self.amplificationBlocks += 1
 			return .Ok(.None)
 		}
+
+		// Commit staged mutations now that packet fits within anti-amplification budget.
+		if clearNeedAck {
+			self.needAckApp = false
+		}
+		if clearPathChal {
+			self.pendingPathChallenge = .None
+		}
+		if clearPathResp {
+			self.pendingPathResponse = .None
+		}
+		if ctrlConsumed > 0 {
+			let nextCtrl: List[QuicFrame] = []
+			var ci = ctrlConsumed
+			for ci < self.pendingControlFrames.Len() {
+				nextCtrl.Push(self.pendingControlFrames[ci])
+				ci += 1
+			}
+			self.pendingControlFrames = nextCtrl
+		}
+		if retxConsumed > 0 {
+			let nextRetx: List[QuicFrame] = []
+			var ri = retxConsumed
+			for ri < self.pendingRetransmitApp.Len() {
+				nextRetx.Push(self.pendingRetransmitApp[ri])
+				ri += 1
+			}
+			self.pendingRetransmitApp = nextRetx
+		}
+		var sj: I64 = 0
+		for sj < stagedStreamIdx.Len() {
+			let idx = stagedStreamIdx[sj]
+			let take = stagedStreamTake[sj]
+			let isFin = stagedStreamFin[sj]
+			var st = self.streams[idx]
+			st.sendOffset += take as U64
+			self.connSendData += take as U64
+			if take == st.pendingWrite.Len() {
+				st.pendingWrite.Clear()
+			} else {
+				let rem = List[U8].WithCapacity(st.pendingWrite.Len() - take)
+				rem.AppendSlice(st.pendingWrite.AsSlice()[take..st.pendingWrite.Len()])
+				st.pendingWrite = rem
+			}
+			if isFin {
+				st.sendFin = true
+				st.pendingWriteFin = false
+			}
+			self.streams[idx] = st
+			sj += 1
+		}
+
 		self.nextPnApp += 1u64
 		if !self.addressValidated {
 			self.bytesSentBeforeValidation += pkt.Len()
@@ -1678,6 +2034,7 @@ def QuicConnection {
 		})
 		if self.state == .Closing {
 			self.state = .Closed
+			self.ZeroizeSecrets()
 		}
 		.Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
 	}

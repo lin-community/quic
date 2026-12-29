@@ -76,7 +76,7 @@ pub fun DecodeVarint(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicError {
 	} else {
 		8
 	}
-	if off + width > buf.Len() {
+	if width > buf.Len() - off {
 		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
 	}
 	var val: U64 = (first & 0x3Fu8) as U64
@@ -86,6 +86,17 @@ pub fun DecodeVarint(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicError {
 		i += 1
 	}
 	.Ok(VarintDecoded{ value: val; nextOffset: off + width })
+}
+
+/// Decodes an RFC 9000 §16 variable-length integer at `buf[off]`, additionally rejecting
+/// non-minimal (overlong) encodings fail-closed with `ERR_FRAME_ENCODING_ERROR`.
+pub fun DecodeVarintMinimal(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicError {
+	let dec = try DecodeVarint(buf, off)
+	let width = dec.nextOffset - off
+	if VarintEncodedLen(dec.value) != width {
+		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "non-minimal varint encoding rejected"))
+	}
+	.Ok(dec)
 }
 
 /// Computes the minimum RFC 9000 §17.1 encoded byte length (`1..4`) for packet number `pn`
@@ -125,12 +136,19 @@ pub fun AppendPacketNumber(dst: List[U8], pn: U64, pnLen: I64) -> Unit ! QuicErr
 /// RFC 9000 Appendix A.3 packet number reconstruction from truncated `truncatedPn` (`pnLen` in `1..4`)
 /// and `largestPn` (`-1` if no packet has been received in this number space yet).
 pub fun DecodePacketNumber(largestPn: I64, truncatedPn: U64, pnLen: I64) -> U64 {
+	let clampedLen = if pnLen < 1 {
+		1
+	} else if pnLen > 4 {
+		4
+	} else {
+		pnLen
+	}
 	let expectedPn: U64 = if largestPn < 0 {
 		0u64
 	} else {
 		largestPn as U64 + 1u64
 	}
-	let pnNbits: U64 = (pnLen * 8) as U64
+	let pnNbits: U64 = (clampedLen * 8) as U64
 	let pnWin: U64 = 1u64 << pnNbits
 	let pnHwin: U64 = pnWin >> 1u64
 	let pnMask: U64 = pnWin - 1u64
@@ -161,7 +179,7 @@ pub fun AppendBeU32(dst: List[U8], v: U32) {
 
 /// Reads a big-endian 32-bit unsigned integer at `buf[off..off+4]`.
 pub fun ReadBeU32(buf: Slice[U8], off: I64) -> U32 ! QuicError {
-	if off < 0 || off + 4 > buf.Len() {
+	if off < 0 || off > buf.Len() - 4 {
 		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated u32"))
 	}
 	let b0 = buf[off] as U32

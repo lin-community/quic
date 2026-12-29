@@ -20,6 +20,12 @@ pub const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: U64 = 0x01u64
 pub const H3_SETTING_MAX_FIELD_SECTION_SIZE: U64 = 0x06u64
 pub const H3_SETTING_QPACK_BLOCKED_STREAMS: U64 = 0x07u64
 
+/// Anti-DoS upper bounds for HTTP/3 frame decoding (fail-closed before allocation).
+pub const H3_MAX_FRAME_PAYLOAD_BYTES: U64 = 16_777_216u64
+pub const H3_MAX_HEADERS_FRAME_BYTES: U64 = 262_144u64
+pub const H3_MAX_SETTINGS_FRAME_BYTES: U64 = 65_536u64
+pub const H3_MAX_SETTINGS_COUNT: I64 = 64
+
 /// Parsed HTTP/3 SETTINGS values.
 pub struct H3Settings {
 	pub qpackMaxTableCapacity: U64 = 4096u64
@@ -111,38 +117,63 @@ pub fun DecodeH3Frame(raw: Slice[U8], off: I64) -> struct(H3Frame, I64) ! QuicEr
 		return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HTTP/2 reserved frame type forbidden in HTTP/3"))
 	}
 	let lenDec = try DecodeVarint(raw, ftDec.nextOffset)
-	let plen = lenDec.value as I64
 	let start = lenDec.nextOffset
-	if plen < 0 || plen > 16_777_216 || start + plen > raw.Len() {
+	if lenDec.value > H3_MAX_FRAME_PAYLOAD_BYTES || lenDec.value > (raw.Len() - start) as U64 {
 		return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "truncated or oversized HTTP/3 frame payload"))
 	}
+	let plen = lenDec.value as I64
 	let pslice = raw[start..start + plen]
 	let nextOff = start + plen
 
 	if ftype == H3_FRAME_DATA {
 		let d = List[U8].WithCapacity(plen)
-		d.AppendSlice(pslice)
+		if plen > 0 {
+			d.AppendSlice(pslice)
+		}
 		return .Ok(.(H3Frame.Data(d), nextOff))
 	}
 	if ftype == H3_FRAME_HEADERS {
+		if lenDec.value > H3_MAX_HEADERS_FRAME_BYTES {
+			return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS frame exceeds safety limit"))
+		}
 		let h = List[U8].WithCapacity(plen)
-		h.AppendSlice(pslice)
+		if plen > 0 {
+			h.AppendSlice(pslice)
+		}
 		return .Ok(.(H3Frame.Headers(h), nextOff))
 	}
 	if ftype == H3_FRAME_CANCEL_PUSH {
 		let idDec = try DecodeVarint(pslice, 0)
+		if idDec.nextOffset != pslice.Len() {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "trailing bytes in CANCEL_PUSH frame"))
+		}
 		return .Ok(.(H3Frame.CancelPush(idDec.value), nextOff))
 	}
 	if ftype == H3_FRAME_SETTINGS {
+		if lenDec.value > H3_MAX_SETTINGS_FRAME_BYTES {
+			return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/3 SETTINGS frame exceeds safety limit"))
+		}
 		var settings = H3Settings.Default()
+		let seenIds: List[U64] = []
 		var soff: I64 = 0
 		for soff < pslice.Len() {
+			if seenIds.Len() >= H3_MAX_SETTINGS_COUNT {
+				return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "too many HTTP/3 SETTINGS entries"))
+			}
 			let idDec = try DecodeVarint(pslice, soff)
 			let valDec = try DecodeVarint(pslice, idDec.nextOffset)
 			soff = valDec.nextOffset
 			if idDec.value == 0x02u64 || idDec.value == 0x03u64 || idDec.value == 0x04u64 || idDec.value == 0x05u64 {
 				return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/2 reserved setting forbidden in HTTP/3"))
 			}
+			var si: I64 = 0
+			for si < seenIds.Len() {
+				if seenIds[si] == idDec.value {
+					return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "duplicate HTTP/3 setting identifier"))
+				}
+				si += 1
+			}
+			seenIds.Push(idDec.value)
 			if idDec.value == H3_SETTING_QPACK_MAX_TABLE_CAPACITY {
 				settings.qpackMaxTableCapacity = valDec.value
 			} else if idDec.value == H3_SETTING_MAX_FIELD_SECTION_SIZE {
@@ -154,6 +185,9 @@ pub fun DecodeH3Frame(raw: Slice[U8], off: I64) -> struct(H3Frame, I64) ! QuicEr
 		return .Ok(.(H3Frame.Settings(settings), nextOff))
 	}
 	if ftype == H3_FRAME_PUSH_PROMISE {
+		if lenDec.value > H3_MAX_HEADERS_FRAME_BYTES {
+			return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 PUSH_PROMISE frame exceeds safety limit"))
+		}
 		let idDec = try DecodeVarint(pslice, 0)
 		let rest = List[U8].WithCapacity(pslice.Len() - idDec.nextOffset)
 		rest.AppendSlice(pslice[idDec.nextOffset..pslice.Len()])
@@ -161,10 +195,16 @@ pub fun DecodeH3Frame(raw: Slice[U8], off: I64) -> struct(H3Frame, I64) ! QuicEr
 	}
 	if ftype == H3_FRAME_GOAWAY {
 		let idDec = try DecodeVarint(pslice, 0)
+		if idDec.nextOffset != pslice.Len() {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "trailing bytes in GOAWAY frame"))
+		}
 		return .Ok(.(H3Frame.GoAway(idDec.value), nextOff))
 	}
 	if ftype == H3_FRAME_MAX_PUSH_ID {
 		let idDec = try DecodeVarint(pslice, 0)
+		if idDec.nextOffset != pslice.Len() {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "trailing bytes in MAX_PUSH_ID frame"))
+		}
 		return .Ok(.(H3Frame.MaxPushId(idDec.value), nextOff))
 	}
 	// RFC 9114 §7.2.8: unknown extension frames are ignored by skipping their payload.
@@ -251,6 +291,7 @@ pub struct H3Connection {
 	pub dynTable: QpackDynamicTable
 	streamBufs: Map[U64, List[U8]]
 	streamCompleted: Map[U64, Bool]
+	uniStreamParsedOffsets: Map[U64, I64] = Map[U64, I64].New()
 }
 
 def H3Connection {
@@ -263,6 +304,7 @@ def H3Connection {
 			dynTable: QpackDynamicTable.New(settings.qpackMaxTableCapacity as I64)
 			streamBufs: Map[U64, List[U8]].New()
 			streamCompleted: Map[U64, Bool].New()
+			uniStreamParsedOffsets: Map[U64, I64].New()
 		}
 	}
 
@@ -355,13 +397,16 @@ def H3Connection {
 				}
 			}
 			if chunk.Len() > 0 {
+				if buf.Len() as U64 + chunk.Len() as U64 > H3_MAX_FRAME_PAYLOAD_BYTES {
+					return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 stream buffer exceeds maximum size"))
+				}
 				buf.AppendSlice(chunk.AsSlice())
 			}
 
 			// Check if unidirectional stream (bit 1 set: 2, 3, 6, 7...)
 			if (sid & 0x02u64) != 0u64 {
 				if buf.Len() > 0 {
-					try self.ProcessUniControlBuf(buf)
+					try self.ProcessUniControlBuf(sid, buf)
 				}
 				i += 1
 				continue
@@ -396,11 +441,14 @@ def H3Connection {
 				}
 			}
 			if chunk.Len() > 0 {
+				if buf.Len() as U64 + chunk.Len() as U64 > H3_MAX_FRAME_PAYLOAD_BYTES {
+					return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 stream buffer exceeds maximum size"))
+				}
 				buf.AppendSlice(chunk.AsSlice())
 			}
 			if (sid & 0x02u64) != 0u64 {
 				if buf.Len() > 0 {
-					try self.ProcessUniControlBuf(buf)
+					try self.ProcessUniControlBuf(sid, buf)
 				}
 				i += 1
 				continue
@@ -415,22 +463,30 @@ def H3Connection {
 		.Ok(out)
 	}
 
-	fun ProcessUniControlBuf(var self, buf: List[U8]) -> Unit ! QuicError {
+	fun ProcessUniControlBuf(var self, sid: U64, buf: List[U8]) -> Unit ! QuicError {
 		let sl = buf.AsSlice()
 		let stDec = try DecodeVarint(sl, 0)
 		if stDec.value != H3_STREAM_CONTROL {
 			return .Ok(.())
 		}
-		var off = stDec.nextOffset
+		var off = self.uniStreamParsedOffsets.Get(sid) ?? stDec.nextOffset
 		for off < sl.Len() {
 			let fr = try DecodeH3Frame(sl, off)
 			off = fr.1
 			match fr.0 {
-				.Settings(s) => self.peerSettings = .Some(s)
+				.Settings(s) => {
+					if self.peerSettings.IsSome() {
+						return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "duplicate SETTINGS frame on control stream"))
+					}
+					self.peerSettings = .Some(s)
+				}
 				.GoAway(id) => self.goAwayStreamId = .Some(id)
+				.Data(_) => return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "DATA frame forbidden on control stream"))
+				.Headers(_) => return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HEADERS frame forbidden on control stream"))
 				_ => {}
 			}
 		}
+		self.uniStreamParsedOffsets.Set(sid, off)
 		.Ok(.())
 	}
 
@@ -448,6 +504,9 @@ def H3Connection {
 			off = fr.1
 			match fr.0 {
 				.Headers(enc) => {
+					if enc.Len() as U64 > self.localSettings.maxFieldSectionSize {
+						return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS exceeds maxFieldSectionSize"))
+					}
 					sawHeaders = true
 					let decoded = try QpackDecodeHeaders(enc.AsSlice(), self.dynTable)
 					var hi: I64 = 0
@@ -496,6 +555,9 @@ def H3Connection {
 			off = fr.1
 			match fr.0 {
 				.Headers(enc) => {
+					if enc.Len() as U64 > self.localSettings.maxFieldSectionSize {
+						return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS exceeds maxFieldSectionSize"))
+					}
 					sawHeaders = true
 					let decoded = try QpackDecodeHeaders(enc.AsSlice(), self.dynTable)
 					var hi: I64 = 0
