@@ -28,6 +28,13 @@ pub trait QuicUdpTransport {
 	fun RecvFrom(var self, buf: List[U8], maxBytes: I64) -> ?struct(I64, String) ! QuicError
 }
 
+/// Batch UDP transport contract extending Sans-IO QUIC I/O for `sendmmsg`/`recvmmsg`-backed
+/// datagram bursts without introducing OS socket dependencies into Sans-IO core modules.
+pub trait QuicBatchUdpTransport {
+	fun SendToBatch(var self, datagrams: Slice[OutboundDatagram]) -> I64 ! QuicError
+	fun RecvFromBatch(var self, bufs: Slice[List[U8]], maxPerPacket: I64, senders: List[String]) -> I64 ! QuicError
+}
+
 /// Endpoint role (`Client` or `Server`).
 pub enum QuicRole {
 	Client

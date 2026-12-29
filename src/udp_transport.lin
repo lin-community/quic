@@ -1,6 +1,7 @@
-//! Native `std.net.UdpSocket` implementation of `QuicUdpTransport`, plus live `H3Server` & `H3Client`
-//! isolated behind `@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)` so pure Sans-IO core
-//! compiles cleanly on `wasm32-wasi`, `js-none`, and embedded targets.
+//! Native `std.net.UdpSocket` implementation of `QuicUdpTransport` and `QuicBatchUdpTransport`
+//! (`SendBatch`/`RecvBatch`/`SendToBatch`/`RecvFromBatch` + UDP GSO/GRO probing), plus live
+//! `H3Server` & `H3Client` isolated behind `@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)`
+//! so pure Sans-IO core compiles cleanly on `wasm32-wasi`, `js-none`, and embedded targets.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
@@ -8,7 +9,11 @@ import core.atomic
 import std.net
 import std.time
 
-/// Native UDP socket adapter implementing the `QuicUdpTransport` DIP trait.
+const QUIC_UDP_BATCH_SIZE: I64 = 16
+const QUIC_UDP_MAX_DATAGRAM: I64 = 2048
+
+/// Native UDP socket adapter implementing `QuicUdpTransport` and `QuicBatchUdpTransport`
+/// backed by `Lin 0.22.0-rc.1` `std.net.UdpSocket` batch (`sendmmsg`/`recvmmsg`) and GSO/GRO APIs.
 pub struct NativeUdpTransport {
 	socket: net.UdpSocket
 	boundPort: U16
@@ -36,6 +41,103 @@ def NativeUdpTransport {
 		self.boundPort
 	}
 
+	/// Connects this UDP socket to a single remote peer, enabling connected `SendBatch`/`RecvBatch` and UDP GSO.
+	pub fun Connect(var self, peerAddr: String) -> Unit ! QuicError {
+		let addr = match net.SocketAddr.Parse(peerAddr) {
+			.Some(a) => a
+			.None => return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "invalid peer UDP address: " + peerAddr))
+		}
+		match self.socket.Connect(addr) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP connect failed: " + e.ToString()))
+		}
+	}
+
+	/// Probes platform/kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+	pub fun Capabilities(self) -> net.UdpCapabilities ! QuicError {
+		match self.socket.Capabilities() {
+			.Ok(c) => .Ok(c)
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP capabilities probe failed: " + e.ToString()))
+		}
+	}
+
+	/// Configures UDP Generic Segmentation Offload segment size in bytes (`0` disables GSO; range `0..=65535`).
+	pub fun SetUdpGsoSegmentSize(var self, segSize: I64) -> Unit ! QuicError {
+		match self.socket.SetUdpGsoSegmentSize(segSize) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP set GSO failed: " + e.ToString()))
+		}
+	}
+
+	/// Queries the current UDP GSO segment size in bytes (`0` when disabled).
+	pub fun UdpGsoSegmentSize(self) -> I64 ! QuicError {
+		match self.socket.UdpGsoSegmentSize() {
+			.Ok(sz) => .Ok(sz)
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP get GSO failed: " + e.ToString()))
+		}
+	}
+
+	/// Enables or disables UDP Generic Receive Offload (`UDP_GRO` / `UDP_RECV_MAX_COALESCED_SIZE`).
+	pub fun SetUdpGro(var self, enabled: Bool) -> Unit ! QuicError {
+		match self.socket.SetUdpGro(enabled) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP set GRO failed: " + e.ToString()))
+		}
+	}
+
+	/// Queries whether UDP GRO is currently enabled on this socket.
+	pub fun UdpGro(self) -> Bool ! QuicError {
+		match self.socket.UdpGro() {
+			.Ok(en) => .Ok(en)
+			.Err(e) => .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP get GRO failed: " + e.ToString()))
+		}
+	}
+
+	/// Sends a batch of datagrams on a connected UDP socket via `std.net.UdpSocket.SendBatch`.
+	pub fun SendBatch(var self, packets: Slice[Slice[U8]]) -> I64 ! QuicError {
+		let total = packets.Len()
+		if total == 0 {
+			return .Ok(0)
+		}
+		var sent: I64 = 0
+		for sent < total {
+			match self.socket.SendBatch(packets[sent..total]) {
+				.Ok(n) => {
+					if n <= 0 {
+						break
+					}
+					sent += n
+				}
+				.Err(e) => {
+					if sent > 0 {
+						return .Ok(sent)
+					}
+					return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP sendBatch failed: " + e.ToString()))
+				}
+			}
+		}
+		.Ok(sent)
+	}
+
+	/// Receives a batch of datagrams on a connected UDP socket via `std.net.UdpSocket.RecvBatch`.
+	///
+	/// Returns `.Ok(0)` on read timeout or non-blocking would-block. Callers should `Clear()`
+	/// each buffer in `bufs` before invoking.
+	pub fun RecvBatch(var self, bufs: Slice[List[U8]], maxPerPacket: I64) -> I64 ! QuicError {
+		if bufs.Len() == 0 || maxPerPacket == 0 {
+			return .Ok(0)
+		}
+		match self.socket.RecvBatch(bufs, maxPerPacket) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					return .Ok(0)
+				}
+				.Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP recvBatch failed: " + e.ToString()))
+			}
+		}
+	}
+
 	pub fun Close(var self) {
 		self.socket.Close()
 	}
@@ -61,7 +163,95 @@ def NativeUdpTransport: QuicUdpTransport {
 	}
 }
 
-/// Live UDP HTTP/3 Server powered by Sans-IO `QuicConnection` + `H3Connection`.
+def NativeUdpTransport: QuicBatchUdpTransport {
+	/// Sends a batch of addressed `OutboundDatagram` packets via `std.net.UdpSocket.SendToBatch`.
+	pub fun SendToBatch(var self, datagrams: Slice[OutboundDatagram]) -> I64 ! QuicError {
+		let total = datagrams.Len()
+		if total == 0 {
+			return .Ok(0)
+		}
+		let items = List[net.UdpDatagram].WithCapacity(total)
+		var i: I64 = 0
+		for i < total {
+			let d = datagrams[i]
+			let addr = match net.SocketAddr.Parse(d.peerAddr) {
+				.Some(a) => a
+				.None => return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "invalid peer UDP address: " + d.peerAddr))
+			}
+			items.Push(net.UdpDatagram{ data: d.bytes.AsSlice(); addr: addr })
+			i += 1
+		}
+		let slice = items.AsSlice()
+		var sent: I64 = 0
+		for sent < total {
+			match self.socket.SendToBatch(slice[sent..total]) {
+				.Ok(n) => {
+					if n <= 0 {
+						break
+					}
+					sent += n
+				}
+				.Err(e) => {
+					if sent > 0 {
+						return .Ok(sent)
+					}
+					return .Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP sendToBatch failed: " + e.ToString()))
+				}
+			}
+		}
+		.Ok(sent)
+	}
+
+	/// Receives a batch of addressed datagrams via `std.net.UdpSocket.RecvFromBatch`, appending
+	/// sender address strings into `senders`. Returns `.Ok(0)` on read timeout or would-block.
+	pub fun RecvFromBatch(
+		var self,
+		bufs: Slice[List[U8]],
+		maxPerPacket: I64,
+		senders: List[String],
+	) -> I64 ! QuicError {
+		if bufs.Len() == 0 || maxPerPacket == 0 {
+			return .Ok(0)
+		}
+		let meta = List[net.UdpRecvMeta].WithCapacity(bufs.Len())
+		match self.socket.RecvFromBatch(bufs, maxPerPacket, meta) {
+			.Ok(n) => {
+				var i: I64 = 0
+				for i < n && i < meta.Len() {
+					senders.Push(meta[i].from.ToString())
+					i += 1
+				}
+				.Ok(n)
+			}
+			.Err(e) => {
+				if e.kind == .TimedOut || e.kind == .WouldBlock {
+					return .Ok(0)
+				}
+				.Err(QuicError.New(.IoError, ERR_INTERNAL_ERROR, "UDP recvFromBatch failed: " + e.ToString()))
+			}
+		}
+	}
+}
+
+fun MakeQuicRxBatchBufs(count: I64, capPerBuf: I64) -> List[List[U8]] {
+	let bufs = List[List[U8]].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		bufs.Push(List[U8].WithCapacity(capPerBuf))
+		i += 1
+	}
+	bufs
+}
+
+fun ClearQuicRxBatchBufs(bufs: List[List[U8]], count: I64) {
+	var i: I64 = 0
+	for i < count && i < bufs.Len() {
+		bufs[i].Clear()
+		i += 1
+	}
+}
+
+/// Live UDP HTTP/3 Server powered by Sans-IO `QuicConnection` + `H3Connection` and batch UDP I/O.
 pub struct H3Server {
 	transport: NativeUdpTransport
 	config: QuicConfig
@@ -100,82 +290,95 @@ def H3Server {
 		var tr = self.transport
 		let conns = Map[String, ^QuicConnection].New()
 		let h3s = Map[String, ^H3Connection].New()
-		let rxBuf = List[U8].WithCapacity(2048)
+		let rxBufs = MakeQuicRxBatchBufs(QUIC_UDP_BATCH_SIZE, QUIC_UDP_MAX_DATAGRAM)
+		let senders = List[String].WithCapacity(QUIC_UDP_BATCH_SIZE)
+		let txBatch = List[OutboundDatagram].WithCapacity(32)
 		var connSeq: U64 = 1u64
+		var prevRecvCount: I64 = 0
 
 		for !(*self.stopped).Load() {
-			rxBuf.Clear()
-			let recvRes = match tr.RecvFrom(rxBuf, 2048) {
-				.Ok(opt) => opt
-				.Err(_) => .None
+			ClearQuicRxBatchBufs(rxBufs, prevRecvCount)
+			senders.Clear()
+			txBatch.Clear()
+			let recvCount = match tr.RecvFromBatch(rxBufs.AsSlice(), QUIC_UDP_MAX_DATAGRAM, senders) {
+				.Ok(n) => n
+				.Err(_) => 0
+			}
+			prevRecvCount = recvCount
+			if recvCount <= 0 {
+				continue
 			}
 			let nowMs = time.SystemTime.Now().UnixMillis()
-			if let .Some(pktInfo) = recvRes {
-				let n = pktInfo.0
-				let peer = pktInfo.1
-				if n > 0 {
-					let connBox = match conns.Get(peer) {
-						.Some(cb) => cb
-						.None => {
-							connSeq += 1u64
-							match QuicConnection.NewServer(peer, self.config, 0x9900u64 + connSeq) {
-								.Ok(nc) => {
-									let b = box nc
-									conns.Set(peer, b)
-									h3s.Set(peer, box H3Connection.New(H3Settings.Default()))
-									b
-								}
-								.Err(_) => continue
+			var pi: I64 = 0
+			for pi < recvCount {
+				let pktSlice = rxBufs[pi].AsSlice()
+				let peer = senders[pi]
+				pi += 1
+				if pktSlice.Len() <= 0 {
+					continue
+				}
+				let connBox = match conns.Get(peer) {
+					.Some(cb) => cb
+					.None => {
+						connSeq += 1u64
+						match QuicConnection.NewServer(peer, self.config, 0x9900u64 + connSeq) {
+							.Ok(nc) => {
+								let b = box nc
+								conns.Set(peer, b)
+								h3s.Set(peer, box H3Connection.New(H3Settings.Default()))
+								b
 							}
+							.Err(_) => continue
 						}
-					}
-					let h3Box = match h3s.Get(peer) {
-						.Some(hb) => hb
-						.None => {
-							let hb = box H3Connection.New(H3Settings.Default())
-							h3s.Set(peer, hb)
-							hb
-						}
-					}
-					match (*connBox).OnDatagramReceived(rxBuf.AsSlice()[0..n], peer, nowMs) {
-						.Ok(.Some(retryDgram)) => {
-							_ = tr.SendTo(retryDgram.bytes.AsSlice(), retryDgram.peerAddr)
-						}
-						.Ok(.None) => {}
-						.Err(_) => {}
-					}
-					if (*connBox).IsEstablished() {
-						if !(*h3Box).controlStreamSent {
-							_ = (*h3Box).SendControlSettings(var *connBox)
-						}
-						if let .Ok(reqs) = (*h3Box).PollRequests(var *connBox) {
-							var ri: I64 = 0
-							for ri < reqs.Len() {
-								let req = reqs[ri]
-								let resp = self.handler(req)
-								_ = (*h3Box).SendResponse(var *connBox, req.streamId, resp)
-								ri += 1
-							}
-						}
-					}
-					// Drain outbound datagrams
-					var burst: I64 = 0
-					for burst < 32 {
-						match (*connBox).PollTransmit(nowMs) {
-							.Ok(.Some(outDgram)) => {
-								_ = tr.SendTo(outDgram.bytes.AsSlice(), outDgram.peerAddr)
-							}
-							_ => break
-						}
-						burst += 1
 					}
 				}
+				let h3Box = match h3s.Get(peer) {
+					.Some(hb) => hb
+					.None => {
+						let hb = box H3Connection.New(H3Settings.Default())
+						h3s.Set(peer, hb)
+						hb
+					}
+				}
+				match (*connBox).OnDatagramReceived(pktSlice, peer, nowMs) {
+					.Ok(.Some(retryDgram)) => {
+						txBatch.Push(retryDgram)
+					}
+					.Ok(.None) => {}
+					.Err(_) => {}
+				}
+				if (*connBox).IsEstablished() {
+					if !(*h3Box).controlStreamSent {
+						_ = (*h3Box).SendControlSettings(var *connBox)
+					}
+					if let .Ok(reqs) = (*h3Box).PollRequests(var *connBox) {
+						var ri: I64 = 0
+						for ri < reqs.Len() {
+							let req = reqs[ri]
+							let resp = self.handler(req)
+							_ = (*h3Box).SendResponse(var *connBox, req.streamId, resp)
+							ri += 1
+						}
+					}
+				}
+				// Collect outbound datagrams into batch burst
+				var burst: I64 = 0
+				for burst < 32 {
+					match (*connBox).PollTransmit(nowMs) {
+						.Ok(.Some(outDgram)) => txBatch.Push(outDgram)
+						_ => break
+					}
+					burst += 1
+				}
+			}
+			if txBatch.Len() > 0 {
+				_ = tr.SendToBatch(txBatch.AsSlice())
 			}
 		}
 	}
 }
 
-/// Live UDP HTTP/3 Client powered by Sans-IO `QuicConnection` + `H3Connection`.
+/// Live UDP HTTP/3 Client powered by Sans-IO `QuicConnection` + `H3Connection` and batch UDP I/O.
 pub struct H3Client {
 	transport: NativeUdpTransport
 	conn: ^QuicConnection
@@ -194,44 +397,53 @@ def H3Client {
 		.Ok(cli)
 	}
 
+	fun FlushOutbound(self, tr: NativeUdpTransport, nowMs: I64, maxBurst: I64) -> Unit ! QuicError {
+		var sock = tr
+		let txBatch = List[OutboundDatagram].WithCapacity(maxBurst)
+		var burst: I64 = 0
+		for burst < maxBurst {
+			match (*self.conn).PollTransmit(nowMs) {
+				.Ok(.Some(d)) => txBatch.Push(d)
+				.Ok(.None) => break
+				.Err(e) => return .Err(e)
+			}
+			burst += 1
+		}
+		if txBatch.Len() > 0 {
+			_ = try sock.SendToBatch(txBatch.AsSlice())
+		}
+		.Ok(.())
+	}
+
 	fun DriveHandshake(self, timeoutMs: I64) -> Unit ! QuicError {
 		var tr = self.transport
 		let deadline = time.SystemTime.Now().UnixMillis() + timeoutMs
-		let rxBuf = List[U8].WithCapacity(2048)
+		let rxBufs = MakeQuicRxBatchBufs(QUIC_UDP_BATCH_SIZE, QUIC_UDP_MAX_DATAGRAM)
+		let senders = List[String].WithCapacity(QUIC_UDP_BATCH_SIZE)
+		var prevRecvCount: I64 = 0
 
 		for !(*self.conn).IsEstablished() {
 			let nowMs = time.SystemTime.Now().UnixMillis()
 			if nowMs > deadline {
 				return .Err(QuicError.New(.IoError, ERR_CONNECTION_REFUSED, "QUIC handshake timed out"))
 			}
-			var burst: I64 = 0
-			for burst < 8 {
-				match (*self.conn).PollTransmit(nowMs) {
-					.Ok(.Some(d)) => _ = try tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
-					.Ok(.None) => break
-					.Err(e) => return .Err(e)
+			try self.FlushOutbound(tr, nowMs, 8)
+			ClearQuicRxBatchBufs(rxBufs, prevRecvCount)
+			senders.Clear()
+			let got = try tr.RecvFromBatch(rxBufs.AsSlice(), QUIC_UDP_MAX_DATAGRAM, senders)
+			prevRecvCount = got
+			var pi: I64 = 0
+			for pi < got {
+				if rxBufs[pi].Len() > 0 {
+					_ = try (*self.conn).OnDatagramReceived(rxBufs[pi].AsSlice(), senders[pi], nowMs)
 				}
-				burst += 1
-			}
-			rxBuf.Clear()
-			if let .Ok(.Some(pkt)) = tr.RecvFrom(rxBuf, 2048) {
-				if pkt.0 > 0 {
-					_ = try (*self.conn).OnDatagramReceived(rxBuf.AsSlice()[0..pkt.0], pkt.1, nowMs)
-				}
+				pi += 1
 			}
 		}
 		// Flush Client Finished + Control SETTINGS
 		let nowDone = time.SystemTime.Now().UnixMillis()
 		_ = try (*self.h3).SendControlSettings(var *self.conn)
-		var flush: I64 = 0
-		for flush < 8 {
-			match (*self.conn).PollTransmit(nowDone) {
-				.Ok(.Some(d)) => _ = try tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
-				.Ok(.None) => break
-				.Err(e) => return .Err(e)
-			}
-			flush += 1
-		}
+		try self.FlushOutbound(tr, nowDone, 8)
 		.Ok(.())
 	}
 
@@ -240,34 +452,35 @@ def H3Client {
 		var tr = self.transport
 		let sid = try (*self.h3).SendRequest(var *self.conn, req)
 		let deadline = time.SystemTime.Now().UnixMillis() + timeoutMs
-		let rxBuf = List[U8].WithCapacity(2048)
+		let rxBufs = MakeQuicRxBatchBufs(QUIC_UDP_BATCH_SIZE, QUIC_UDP_MAX_DATAGRAM)
+		let senders = List[String].WithCapacity(QUIC_UDP_BATCH_SIZE)
+		var prevRecvCount: I64 = 0
 
 		for true {
 			let nowMs = time.SystemTime.Now().UnixMillis()
 			if nowMs > deadline {
 				return .Err(QuicError.New(.IoError, H3_REQUEST_INCOMPLETE, "HTTP/3 response timed out"))
 			}
-			var burst: I64 = 0
-			for burst < 16 {
-				match (*self.conn).PollTransmit(nowMs) {
-					.Ok(.Some(d)) => _ = try tr.SendTo(d.bytes.AsSlice(), d.peerAddr)
-					.Ok(.None) => break
-					.Err(e) => return .Err(e)
+			try self.FlushOutbound(tr, nowMs, 16)
+			ClearQuicRxBatchBufs(rxBufs, prevRecvCount)
+			senders.Clear()
+			let got = try tr.RecvFromBatch(rxBufs.AsSlice(), QUIC_UDP_MAX_DATAGRAM, senders)
+			prevRecvCount = got
+			var pi: I64 = 0
+			for pi < got {
+				if rxBufs[pi].Len() > 0 {
+					_ = try (*self.conn).OnDatagramReceived(rxBufs[pi].AsSlice(), senders[pi], nowMs)
 				}
-				burst += 1
+				pi += 1
 			}
-			rxBuf.Clear()
-			if let .Ok(.Some(pkt)) = tr.RecvFrom(rxBuf, 2048) {
-				if pkt.0 > 0 {
-					_ = try (*self.conn).OnDatagramReceived(rxBuf.AsSlice()[0..pkt.0], pkt.1, nowMs)
-					let resps = try (*self.h3).PollResponses(var *self.conn)
-					var ri: I64 = 0
-					for ri < resps.Len() {
-						if resps[ri].streamId == sid {
-							return .Ok(resps[ri])
-						}
-						ri += 1
+			if got > 0 {
+				let resps = try (*self.h3).PollResponses(var *self.conn)
+				var ri: I64 = 0
+				for ri < resps.Len() {
+					if resps[ri].streamId == sid {
+						return .Ok(resps[ri])
 					}
+					ri += 1
 				}
 			}
 		}
