@@ -670,3 +670,160 @@ pub fun TestConcurrentLoopbackHttp3RaceStress(t: ^testing.Test) {
 	t.Equal((*failCount).Load(), 0)
 	t.Equal((*okCount).Load(), workers * reqsPerWorker)
 }
+
+@Test
+pub fun TestQpackStaticTableExhaustiveDispatchParity(t: ^testing.Test) {
+	// Verify every single RFC 9204 Appendix A entry (0..98) matches O(1) FindQpackStatic identically.
+	var i: I64 = 0
+	for i < QPACK_STATIC_TABLE_LEN {
+		let entry = match QpackStaticEntry(i) {
+			.Some(e) => e
+			.None => {
+				t.Fail("missing QPACK static entry " + i.ToString())
+				return
+			}
+		}
+		let exact = FindQpackStatic(entry.name, entry.value)
+		t.Equal(exact.0, i)
+		t.Equal(exact.1, i)
+
+		// Name-only lookup with a non-matching value must return (-1, firstIndexForName).
+		let nameOnly = FindQpackStatic(entry.name, "__never_matches_value__")
+		t.Equal(nameOnly.0, -1)
+		t.Assert(nameOnly.1 >= 0 && nameOnly.1 <= i)
+		let first = match QpackStaticEntry(nameOnly.1) {
+			.Some(e) => e
+			.None => {
+				t.Fail("invalid name-only index")
+				return
+			}
+		}
+		t.Equal(first.name, entry.name)
+		i += 1
+	}
+	// Unknown header names must miss cleanly.
+	let miss1 = FindQpackStatic("x-custom-missing", "v")
+	t.Equal(miss1.0, -1)
+	t.Equal(miss1.1, -1)
+	let miss2 = FindQpackStatic(":unknown", "v")
+	t.Equal(miss2.0, -1)
+	t.Equal(miss2.1, -1)
+}
+
+@Test
+pub fun TestZeroAllocPacketFrameQpackAndH3SpanParityAndAdversarial(t: ^testing.Test) {
+	// 1. ParsePacketHeaderBounds + BuildProtectedPacketInto + UnprotectPacketInto parity (Short & Initial)
+	let dcid = HexBytes("8394c8f03e515708")
+	let scid = HexBytes("01020304")
+	let kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+	let pt = "zero-alloc-1rtt-payload-0123456789".Bytes()
+	let pktBuf = List[U8].WithCapacity(256)
+	let workBuf = List[U8].WithCapacity(256)
+	let outPt = List[U8].WithCapacity(256)
+
+	// Initial Long Header bounds + Into round-trip
+	t.AssertOk(BuildProtectedPacketInto(
+		pktBuf,
+		.Initial,
+		dcid.AsSlice(),
+		scid.AsSlice(),
+		[],
+		1u64,
+		-1,
+		false,
+		kp.clientKeys,
+		pt,
+		1200,
+	))
+	t.Equal(pktBuf.Len(), 1200)
+	let initUnp = t.AssertOk(UnprotectPacketInto(workBuf, outPt, pktBuf.AsSlice(), 8, -1, kp.clientKeys))
+	t.Equal(initUnp.0, 1u64)
+	t.Equal(initUnp.2, 1200)
+
+	// Short Header (1-RTT) bounds + Into round-trip
+	t.AssertOk(BuildProtectedPacketInto(pktBuf, .OneRtt, dcid.AsSlice(), [], [], 42u64, 41, true, kp.clientKeys, pt, 0))
+	let unp = t.AssertOk(UnprotectPacketInto(workBuf, outPt, pktBuf.AsSlice(), 8, 41, kp.clientKeys))
+	t.Equal(unp.0, 42u64)
+	t.Equal(unp.1, true)
+	t.Equal(unp.2, pktBuf.Len())
+	t.Equal(BytesToString(outPt.AsSlice()), "zero-alloc-1rtt-payload-0123456789")
+
+	// Tampered ciphertext rejected fail-closed
+	let tampered = List[U8].WithCapacity(pktBuf.Len())
+	tampered.AppendSlice(pktBuf.AsSlice())
+	tampered[tampered.Len() - 1] = tampered[tampered.Len() - 1] ^ 0x01u8
+	t.Assert(UnprotectPacketInto(workBuf, outPt, tampered.AsSlice(), 8, 41, kp.clientKeys).IsErr())
+
+	// 2. EncodeStreamFrameSlice + DecodeFramesSpansInto parity + adversarial bounds
+	let frameBuf = List[U8].WithCapacity(128)
+	t.AssertOk(EncodeFrame(frameBuf, .Ack(100u64, 7u64, [AckRange{ smallest: 95u64; largest: 100u64 }])))
+	t.AssertOk(EncodeStreamFrameSlice(frameBuf, 4u64, 256u64, true, "stream-span-body".Bytes()))
+	t.AssertOk(EncodeFrame(frameBuf, .HandshakeDone))
+	let spans = List[QuicFrameSpan].WithCapacity(4)
+	t.AssertOk(DecodeFramesSpansInto(frameBuf.AsSlice(), spans))
+	t.Equal(spans.Len(), 3)
+	t.Equal(spans[0].frameType, 0x02u64)
+	t.Equal(spans[0].ackLargest, 100u64)
+	t.Equal(spans[0].ackRangeCount, 1)
+	t.Equal(spans[1].streamId, 4u64)
+	t.Equal(spans[1].offset, 256u64)
+	t.Equal(spans[1].fin, true)
+	t.Equal(
+		BytesToString(frameBuf.AsSlice()[spans[1].dataStart..spans[1].dataStart + spans[1].dataLen]),
+		"stream-span-body",
+	)
+	t.Equal(spans[2].frameType, 0x1Eu64)
+
+	// Adversarial ACK underflow rejected by span decoder too
+	let badAck: Array[U8, 5] = [0x02u8, 0x05u8, 0x00u8, 0x00u8, 0x0Au8]
+	t.Assert(DecodeFramesSpansInto(badAck.AsSlice(), spans).IsErr())
+
+	// 3. QpackEncodeHeadersInto + QpackDecodeHeadersInto parity
+	var dynTab = QpackDynamicTable.New(1024)
+	_ = t.AssertOk(dynTab.Insert("x-custom", "val-1"))
+	let hdrs: List[QpackHeader] = [
+		QpackHeader{ name: ":method"; value: "POST" },
+		QpackHeader{ name: ":scheme"; value: "https" },
+		QpackHeader{ name: ":path"; value: "/v2/submit" },
+		QpackHeader{ name: "content-type"; value: "application/json" },
+		QpackHeader{ name: "x-custom"; value: "val-1" },
+		QpackHeader{ name: "x-lit"; value: "hello" },
+	]
+	let qBuf = List[U8].WithCapacity(128)
+	t.AssertOk(QpackEncodeHeadersInto(hdrs, dynTab, qBuf))
+	let legacyEnc = t.AssertOk(QpackEncodeHeaders(hdrs, dynTab))
+	t.Equal(qBuf.Len(), legacyEnc.Len())
+	let outHdrs = List[QpackHeader].WithCapacity(8)
+	t.AssertOk(QpackDecodeHeadersInto(qBuf.AsSlice(), dynTab, outHdrs))
+	t.Equal(outHdrs.Len(), hdrs.Len())
+	var hi: I64 = 0
+	for hi < hdrs.Len() {
+		t.Equal(outHdrs[hi].name, hdrs[hi].name)
+		t.Equal(outHdrs[hi].value, hdrs[hi].value)
+		hi += 1
+	}
+
+	// 4. EncodeH3DataInto / EncodeH3HeadersInto / DecodeH3FrameSpan + zero-alloc SETTINGS encode
+	let h3Buf = List[U8].WithCapacity(128)
+	t.AssertOk(EncodeH3HeadersInto(h3Buf, qBuf.AsSlice()))
+	t.AssertOk(EncodeH3DataInto(h3Buf, "h3-body".Bytes()))
+	t.AssertOk(EncodeH3Frame(h3Buf, .Settings(H3Settings.Default())))
+	let s1 = t.AssertOk(DecodeH3FrameSpan(h3Buf.AsSlice(), 0))
+	t.Equal(s1.0.frameType, H3_FRAME_HEADERS)
+	t.Equal(s1.0.payloadLen, qBuf.Len())
+	let s2 = t.AssertOk(DecodeH3FrameSpan(h3Buf.AsSlice(), s1.1))
+	t.Equal(s2.0.frameType, H3_FRAME_DATA)
+	t.Equal(BytesToString(h3Buf.AsSlice()[s2.0.payloadStart..s2.0.payloadStart + s2.0.payloadLen]), "h3-body")
+	let s3 = t.AssertOk(DecodeH3Frame(h3Buf.AsSlice(), s2.1))
+	match s3.0 {
+		.Settings(st) => {
+			t.Equal(st.qpackMaxTableCapacity, 4096u64)
+			t.Equal(st.maxFieldSectionSize, 65536u64)
+			t.Equal(st.qpackBlockedStreams, 16u64)
+		}
+		_ => t.Fail("expected SETTINGS")
+	}
+	// Reserved HTTP/2 frame type rejected by DecodeH3FrameSpan
+	let h2Pri: Array[U8, 2] = [0x02u8, 0x00u8]
+	t.Assert(DecodeH3FrameSpan(h2Pri.AsSlice(), 0).IsErr())
+}

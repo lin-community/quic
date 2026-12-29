@@ -7,6 +7,8 @@ pub const MAX_VARINT: U64 = 4_611_686_018_427_387_903u64
 pub const MAX_STREAM_ID: U64 = MAX_VARINT
 
 /// Returns the encoded byte length (`1`, `2`, `4`, or `8`) for `v`, or `0` if `v > MAX_VARINT`.
+@Inline
+@NoGC
 pub fun VarintEncodedLen(v: U64) -> I64 {
 	if v <= 63u64 {
 		1
@@ -61,31 +63,40 @@ pub struct VarintDecoded {
 
 /// Decodes an RFC 9000 §16 variable-length integer starting at `buf[off]`.
 /// Rejects truncated buffers strictly.
+@Inline
 pub fun DecodeVarint(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicError {
-	if off < 0 || off >= buf.Len() {
+	let n = buf.Len()
+	if off < 0 || off >= n {
 		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint prefix"))
 	}
 	let first = buf[off]
-	let prefix = first >> 6u8
-	let width: I64 = if prefix == 0u8 {
-		1
-	} else if prefix == 1u8 {
-		2
-	} else if prefix == 2u8 {
-		4
-	} else {
-		8
+	if first < 0x40u8 {
+		return .Ok(VarintDecoded{ value: first as U64; nextOffset: off + 1 })
 	}
-	if width > buf.Len() - off {
+	let rem = n - off
+	if first < 0x80u8 {
+		if rem < 2 {
+			return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
+		}
+		let v = (((first & 0x3Fu8) as U64) << 8u64) | (buf[off + 1] as U64)
+		return .Ok(VarintDecoded{ value: v; nextOffset: off + 2 })
+	}
+	if first < 0xC0u8 {
+		if rem < 4 {
+			return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
+		}
+		let v = (((first & 0x3Fu8) as U64) << 24u64) | ((buf[off + 1] as U64) << 16u64) |
+			((buf[off + 2] as U64) << 8u64) | (buf[off + 3] as U64)
+		return .Ok(VarintDecoded{ value: v; nextOffset: off + 4 })
+	}
+	if rem < 8 {
 		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
 	}
-	var val: U64 = (first & 0x3Fu8) as U64
-	var i: I64 = 1
-	for i < width {
-		val = (val << 8u64) | (buf[off + i] as U64)
-		i += 1
-	}
-	.Ok(VarintDecoded{ value: val; nextOffset: off + width })
+	let hi = (((first & 0x3Fu8) as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
+		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64)
+	let lo = ((buf[off + 4] as U64) << 24u64) | ((buf[off + 5] as U64) << 16u64) |
+		((buf[off + 6] as U64) << 8u64) | (buf[off + 7] as U64)
+	.Ok(VarintDecoded{ value: hi | lo; nextOffset: off + 8 })
 }
 
 /// Decodes an RFC 9000 §16 variable-length integer at `buf[off]`, additionally rejecting
@@ -101,6 +112,8 @@ pub fun DecodeVarintMinimal(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicErr
 
 /// Computes the minimum RFC 9000 §17.1 encoded byte length (`1..4`) for packet number `pn`
 /// given the largest acknowledged packet number `largestAcked` (`-1` if none).
+@Inline
+@NoGC
 pub fun PacketNumberEncodedLen(pn: U64, largestAcked: I64) -> I64 {
 	let numUnacked: U64 = if largestAcked < 0 {
 		pn + 1u64
@@ -135,6 +148,8 @@ pub fun AppendPacketNumber(dst: List[U8], pn: U64, pnLen: I64) -> Unit ! QuicErr
 
 /// RFC 9000 Appendix A.3 packet number reconstruction from truncated `truncatedPn` (`pnLen` in `1..4`)
 /// and `largestPn` (`-1` if no packet has been received in this number space yet).
+@Inline
+@NoGC
 pub fun DecodePacketNumber(largestPn: I64, truncatedPn: U64, pnLen: I64) -> U64 {
 	let clampedLen = if pnLen < 1 {
 		1
@@ -191,11 +206,8 @@ pub fun ReadBeU32(buf: Slice[U8], off: I64) -> U32 ! QuicError {
 
 /// Converts a UTF-8/ASCII byte slice into a `String`.
 pub fun BytesToString(data: Slice[U8]) -> String {
-	let sb = StringBuilder.WithCapacity(data.Len())
-	var i: I64 = 0
-	for i < data.Len() {
-		sb.AppendByte(data[i])
-		i += 1
+	if data.Len() == 0 {
+		return ""
 	}
-	sb.Build()
+	String.FromBytes(data)
 }

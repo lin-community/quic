@@ -65,6 +65,40 @@ pub fun BenchQuic1RttProtectUnprotect1KB(b: ^testing.Bench) {
 }
 
 @Bench
+pub fun BenchQuic1RttProtectUnprotectInto1KB(b: ^testing.Bench) {
+	let dcid: Array[U8, 8] = [0x83u8, 0x94u8, 0xC8u8, 0xF0u8, 0x3Eu8, 0x51u8, 0x57u8, 0x08u8]
+	let kp = match DeriveInitialKeyPair(dcid.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => panic "key derive failed"
+	}
+	let keys = kp.clientKeys
+	let pt = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		pt.Push((i * 13 & 0xFF) as U8)
+		i += 1
+	}
+	let ptSl = pt.AsSlice()
+	let pktBuf = List[U8].WithCapacity(1088)
+	let workBuf = List[U8].WithCapacity(1088)
+	let outPt = List[U8].WithCapacity(1088)
+	let pnBox = box 100u64
+	b.SetBytes(1024)
+	b.Iter { =>
+		*pnBox = *pnBox + 1u64
+		let pn = *pnBox
+		match BuildProtectedPacketInto(pktBuf, .OneRtt, dcid.AsSlice(), [], [], pn, (pn - 1u64) as I64, false, keys, ptSl, 0) {
+			.Ok(_) => {}
+			.Err(_) => panic "protect into failed"
+		}
+		match UnprotectPacketInto(workBuf, outPt, pktBuf.AsSlice(), 8, (pn - 1u64) as I64, keys) {
+			.Ok(_) => b.Keep(outPt.Len())
+			.Err(_) => panic "unprotect into failed"
+		}
+	}
+}
+
+@Bench
 pub fun BenchQuicFrameEncodeDecode(b: ^testing.Bench) {
 	let chunk = List[U8].WithCapacity(512)
 	var i: I64 = 0
@@ -83,6 +117,30 @@ pub fun BenchQuicFrameEncodeDecode(b: ^testing.Bench) {
 			.Err(_) => 0
 		}
 		b.Keep(frames)
+	}
+}
+
+@Bench
+pub fun BenchQuicFrameEncodeDecodeSpans(b: ^testing.Bench) {
+	let chunk = List[U8].WithCapacity(512)
+	var i: I64 = 0
+	for i < 512 {
+		chunk.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let chunkSl = chunk.AsSlice()
+	let ackRanges: List[AckRange] = [AckRange{ smallest: 90u64; largest: 100u64 }]
+	let buf = List[U8].WithCapacity(600)
+	let spans = List[QuicFrameSpan].WithCapacity(4)
+	b.SetBytes(512)
+	b.Iter { =>
+		buf.Clear()
+		_ = EncodeFrame(buf, .Ack(100u64, 5u64, ackRanges))
+		_ = EncodeStreamFrameSlice(buf, 4u64, 1024u64, false, chunkSl)
+		match DecodeFramesSpansInto(buf.AsSlice(), spans) {
+			.Ok(_) => b.Keep(spans.Len())
+			.Err(_) => {}
+		}
 	}
 }
 
@@ -112,6 +170,32 @@ pub fun BenchQpackEncodeDecodeHeaders(b: ^testing.Bench) {
 }
 
 @Bench
+pub fun BenchQpackEncodeDecodeHeadersInto(b: ^testing.Bench) {
+	var dynTab = QpackDynamicTable.New(1024)
+	_ = dynTab.Insert("x-service", "lin-edge")
+	let hdrs: List[QpackHeader] = [
+		QpackHeader{ name: ":method"; value: "GET" },
+		QpackHeader{ name: ":scheme"; value: "https" },
+		QpackHeader{ name: ":path"; value: "/api/v1/items" },
+		QpackHeader{ name: ":authority"; value: "edge.example.com" },
+		QpackHeader{ name: "accept-encoding"; value: "gzip, deflate, br" },
+		QpackHeader{ name: "x-service"; value: "lin-edge" },
+	]
+	let encBuf = List[U8].WithCapacity(128)
+	let outHdrs = List[QpackHeader].WithCapacity(8)
+	b.Iter { =>
+		match QpackEncodeHeadersInto(hdrs, dynTab, encBuf) {
+			.Ok(_) => {}
+			.Err(_) => return
+		}
+		match QpackDecodeHeadersInto(encBuf.AsSlice(), dynTab, outHdrs) {
+			.Ok(_) => b.Keep(outHdrs.Len())
+			.Err(_) => {}
+		}
+	}
+}
+
+@Bench
 pub fun BenchH3FrameEncodeDecode(b: ^testing.Bench) {
 	let body = List[U8].WithCapacity(1024)
 	var i: I64 = 0
@@ -129,5 +213,26 @@ pub fun BenchH3FrameEncodeDecode(b: ^testing.Bench) {
 			.Err(_) => 0
 		}
 		b.Keep(n)
+	}
+}
+
+@Bench
+pub fun BenchH3FrameEncodeDecodeSpan(b: ^testing.Bench) {
+	let body = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		body.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let bodySl = body.AsSlice()
+	let buf = List[U8].WithCapacity(1060)
+	b.SetBytes(1024)
+	b.Iter { =>
+		buf.Clear()
+		_ = EncodeH3DataInto(buf, bodySl)
+		match DecodeH3FrameSpan(buf.AsSlice(), 0) {
+			.Ok(r) => b.Keep(r.0.payloadLen)
+			.Err(_) => {}
+		}
 	}
 }

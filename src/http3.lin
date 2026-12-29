@@ -50,59 +50,125 @@ pub enum H3Frame {
 	MaxPushId(U64)
 }
 
+/// Zero-copy span descriptor for a decoded RFC 9114 HTTP/3 frame inside `raw`.
+pub struct H3FrameSpan {
+	pub frameType: U64
+	pub payloadStart: I64
+	pub payloadLen: I64
+}
+
+/// Zero-allocation HTTP/3 `DATA` frame encoder from a raw byte slice into `dst`.
+pub fun EncodeH3DataInto(dst: List[U8], payload: Slice[U8]) -> Unit ! QuicError {
+	dst.Reserve(1 + VarintEncodedLen(payload.Len() as U64) + payload.Len())
+	try AppendVarint(dst, H3_FRAME_DATA)
+	try AppendVarint(dst, payload.Len() as U64)
+	if payload.Len() > 0 {
+		dst.AppendSlice(payload)
+	}
+	.Ok(.())
+}
+
+/// Zero-allocation HTTP/3 `HEADERS` frame encoder from a raw QPACK slice into `dst`.
+pub fun EncodeH3HeadersInto(dst: List[U8], encodedFields: Slice[U8]) -> Unit ! QuicError {
+	dst.Reserve(1 + VarintEncodedLen(encodedFields.Len() as U64) + encodedFields.Len())
+	try AppendVarint(dst, H3_FRAME_HEADERS)
+	try AppendVarint(dst, encodedFields.Len() as U64)
+	if encodedFields.Len() > 0 {
+		dst.AppendSlice(encodedFields)
+	}
+	.Ok(.())
+}
+
+/// Zero-allocation RFC 9114 HTTP/3 frame header & bounds decoder at `raw[off..]`.
+/// Rejects HTTP/2-reserved frame types (`0x02`, `0x06`, `0x08`, `0x09`) and oversized/truncated payloads.
+pub fun DecodeH3FrameSpan(raw: Slice[U8], off: I64) -> struct(H3FrameSpan, I64) ! QuicError {
+	let ftDec = try DecodeVarint(raw, off)
+	let ftype = ftDec.value
+	if ftype == 0x02u64 || ftype == 0x06u64 || ftype == 0x08u64 || ftype == 0x09u64 {
+		return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HTTP/2 reserved frame type forbidden in HTTP/3"))
+	}
+	let lenDec = try DecodeVarint(raw, ftDec.nextOffset)
+	let start = lenDec.nextOffset
+	if lenDec.value > H3_MAX_FRAME_PAYLOAD_BYTES || lenDec.value > (raw.Len() - start) as U64 {
+		return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "truncated or oversized HTTP/3 frame payload"))
+	}
+	if (ftype == H3_FRAME_HEADERS || ftype == H3_FRAME_PUSH_PROMISE) && lenDec.value > H3_MAX_HEADERS_FRAME_BYTES {
+		return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS frame exceeds safety limit"))
+	}
+	if ftype == H3_FRAME_SETTINGS && lenDec.value > H3_MAX_SETTINGS_FRAME_BYTES {
+		return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/3 SETTINGS frame exceeds safety limit"))
+	}
+	let plen = lenDec.value as I64
+	.Ok(.(H3FrameSpan{ frameType: ftype; payloadStart: start; payloadLen: plen }, start + plen))
+}
+
 /// Encodes a single RFC 9114 HTTP/3 frame into `dst`.
 pub fun EncodeH3Frame(dst: List[U8], frame: H3Frame) -> Unit ! QuicError {
 	match frame {
 		.Data(payload) => {
-			try AppendVarint(dst, H3_FRAME_DATA)
-			try AppendVarint(dst, payload.Len() as U64)
-			dst.AppendSlice(payload.AsSlice())
+			try EncodeH3DataInto(dst, payload.AsSlice())
 		}
 		.Headers(encodedFields) => {
-			try AppendVarint(dst, H3_FRAME_HEADERS)
-			try AppendVarint(dst, encodedFields.Len() as U64)
-			dst.AppendSlice(encodedFields.AsSlice())
+			try EncodeH3HeadersInto(dst, encodedFields.AsSlice())
 		}
 		.CancelPush(pushId) => {
-			let body: List[U8] = []
-			try AppendVarint(body, pushId)
+			let bodyLen = VarintEncodedLen(pushId)
+			if bodyLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
 			try AppendVarint(dst, H3_FRAME_CANCEL_PUSH)
-			try AppendVarint(dst, body.Len() as U64)
-			dst.AppendSlice(body.AsSlice())
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, pushId)
 		}
 		.Settings(s) => {
-			let body: List[U8] = []
-			try AppendVarint(body, H3_SETTING_QPACK_MAX_TABLE_CAPACITY)
-			try AppendVarint(body, s.qpackMaxTableCapacity)
-			try AppendVarint(body, H3_SETTING_MAX_FIELD_SECTION_SIZE)
-			try AppendVarint(body, s.maxFieldSectionSize)
-			try AppendVarint(body, H3_SETTING_QPACK_BLOCKED_STREAMS)
-			try AppendVarint(body, s.qpackBlockedStreams)
+			let l1 = VarintEncodedLen(s.qpackMaxTableCapacity)
+			let l2 = VarintEncodedLen(s.maxFieldSectionSize)
+			let l3 = VarintEncodedLen(s.qpackBlockedStreams)
+			if l1 == 0 || l2 == 0 || l3 == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			let bodyLen = 3 + l1 + l2 + l3
+			dst.Reserve(2 + bodyLen)
 			try AppendVarint(dst, H3_FRAME_SETTINGS)
-			try AppendVarint(dst, body.Len() as U64)
-			dst.AppendSlice(body.AsSlice())
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, H3_SETTING_QPACK_MAX_TABLE_CAPACITY)
+			try AppendVarint(dst, s.qpackMaxTableCapacity)
+			try AppendVarint(dst, H3_SETTING_MAX_FIELD_SECTION_SIZE)
+			try AppendVarint(dst, s.maxFieldSectionSize)
+			try AppendVarint(dst, H3_SETTING_QPACK_BLOCKED_STREAMS)
+			try AppendVarint(dst, s.qpackBlockedStreams)
 		}
 		.PushPromise(pushId, encodedFields) => {
-			let body: List[U8] = []
-			try AppendVarint(body, pushId)
-			body.AppendSlice(encodedFields.AsSlice())
+			let idLen = VarintEncodedLen(pushId)
+			if idLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			let bodyLen = idLen + encodedFields.Len()
+			dst.Reserve(1 + VarintEncodedLen(bodyLen as U64) + bodyLen)
 			try AppendVarint(dst, H3_FRAME_PUSH_PROMISE)
-			try AppendVarint(dst, body.Len() as U64)
-			dst.AppendSlice(body.AsSlice())
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, pushId)
+			if encodedFields.Len() > 0 {
+				dst.AppendSlice(encodedFields.AsSlice())
+			}
 		}
 		.GoAway(streamId) => {
-			let body: List[U8] = []
-			try AppendVarint(body, streamId)
+			let bodyLen = VarintEncodedLen(streamId)
+			if bodyLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
 			try AppendVarint(dst, H3_FRAME_GOAWAY)
-			try AppendVarint(dst, body.Len() as U64)
-			dst.AppendSlice(body.AsSlice())
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, streamId)
 		}
 		.MaxPushId(pushId) => {
-			let body: List[U8] = []
-			try AppendVarint(body, pushId)
+			let bodyLen = VarintEncodedLen(pushId)
+			if bodyLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
 			try AppendVarint(dst, H3_FRAME_MAX_PUSH_ID)
-			try AppendVarint(dst, body.Len() as U64)
-			dst.AppendSlice(body.AsSlice())
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, pushId)
 		}
 	}
 	.Ok(.())

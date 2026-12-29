@@ -21,140 +21,588 @@ pub const QPACK_MAX_TABLE_CAPACITY: I64 = 1_048_576
 /// Maximum total encoded or decoded QPACK field section size in bytes (256 KiB anti-DoS cap).
 pub const QPACK_MAX_SECTION_BYTES: I64 = 262_144
 
+/// RFC 9204 Appendix A static table names (99 entries, indices `0..98`).
+const QPACK_STATIC_NAMES: Slice[String] = [
+	":authority",
+	":path",
+	"age",
+	"content-disposition",
+	"content-length",
+	"cookie",
+	"date",
+	"etag",
+	"if-modified-since",
+	"if-none-match",
+	"last-modified",
+	"link",
+	"location",
+	"referer",
+	"set-cookie",
+	":method",
+	":method",
+	":method",
+	":method",
+	":method",
+	":method",
+	":method",
+	":scheme",
+	":scheme",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	"accept",
+	"accept",
+	"accept-encoding",
+	"accept-ranges",
+	"access-control-allow-headers",
+	"access-control-allow-headers",
+	"access-control-allow-origin",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"content-encoding",
+	"content-encoding",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"range",
+	"strict-transport-security",
+	"strict-transport-security",
+	"strict-transport-security",
+	"vary",
+	"vary",
+	"x-content-type-options",
+	"x-xss-protection",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	"accept-language",
+	"access-control-allow-credentials",
+	"access-control-allow-credentials",
+	"access-control-allow-headers",
+	"access-control-allow-methods",
+	"access-control-allow-methods",
+	"access-control-allow-methods",
+	"access-control-expose-headers",
+	"access-control-request-headers",
+	"access-control-request-method",
+	"access-control-request-method",
+	"alt-svc",
+	"authorization",
+	"content-security-policy",
+	"early-data",
+	"expect-ct",
+	"forwarded",
+	"if-range",
+	"origin",
+	"purpose",
+	"server",
+	"timing-allow-origin",
+	"upgrade-insecure-requests",
+	"user-agent",
+	"x-forwarded-for",
+	"x-frame-options",
+	"x-frame-options",
+]
+
+/// RFC 9204 Appendix A static table values (99 entries, indices `0..98`).
+const QPACK_STATIC_VALUES: Slice[String] = [
+	"",
+	"/",
+	"0",
+	"",
+	"0",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"CONNECT",
+	"DELETE",
+	"GET",
+	"HEAD",
+	"OPTIONS",
+	"POST",
+	"PUT",
+	"http",
+	"https",
+	"103",
+	"200",
+	"304",
+	"404",
+	"503",
+	"*/*",
+	"application/dns-message",
+	"gzip, deflate, br",
+	"bytes",
+	"cache-control",
+	"content-type",
+	"*",
+	"max-age=0",
+	"max-age=2592000",
+	"max-age=604800",
+	"no-cache",
+	"no-store",
+	"public, max-age=31536000",
+	"br",
+	"gzip",
+	"application/dns-message",
+	"application/javascript",
+	"application/json",
+	"application/x-www-form-urlencoded",
+	"image/gif",
+	"image/jpeg",
+	"image/png",
+	"text/css",
+	"text/html; charset=utf-8",
+	"text/plain",
+	"text/plain;charset=utf-8",
+	"bytes=0-",
+	"max-age=31536000",
+	"max-age=31536000; includesubdomains",
+	"max-age=31536000; includesubdomains; preload",
+	"accept-encoding",
+	"origin",
+	"nosniff",
+	"1; mode=block",
+	"100",
+	"204",
+	"206",
+	"302",
+	"400",
+	"403",
+	"421",
+	"425",
+	"500",
+	"",
+	"FALSE",
+	"TRUE",
+	"*",
+	"get",
+	"get, post, options",
+	"options",
+	"content-length",
+	"content-type",
+	"get",
+	"post",
+	"clear",
+	"",
+	"script-src 'none'; object-src 'none'; base-uri 'none'",
+	"1",
+	"",
+	"",
+	"",
+	"",
+	"prefetch",
+	"",
+	"*",
+	"1",
+	"",
+	"",
+	"deny",
+	"sameorigin",
+]
+
 /// RFC 9204 Appendix A complete 99-entry QPACK Static Table (indices `0..98`).
+@Inline
 pub fun QpackStaticEntry(index: I64) -> ?QpackHeader {
-	match index {
-		0 => .Some(QpackHeader{ name: ":authority"; value: "" })
-		1 => .Some(QpackHeader{ name: ":path"; value: "/" })
-		2 => .Some(QpackHeader{ name: "age"; value: "0" })
-		3 => .Some(QpackHeader{ name: "content-disposition"; value: "" })
-		4 => .Some(QpackHeader{ name: "content-length"; value: "0" })
-		5 => .Some(QpackHeader{ name: "cookie"; value: "" })
-		6 => .Some(QpackHeader{ name: "date"; value: "" })
-		7 => .Some(QpackHeader{ name: "etag"; value: "" })
-		8 => .Some(QpackHeader{ name: "if-modified-since"; value: "" })
-		9 => .Some(QpackHeader{ name: "if-none-match"; value: "" })
-		10 => .Some(QpackHeader{ name: "last-modified"; value: "" })
-		11 => .Some(QpackHeader{ name: "link"; value: "" })
-		12 => .Some(QpackHeader{ name: "location"; value: "" })
-		13 => .Some(QpackHeader{ name: "referer"; value: "" })
-		14 => .Some(QpackHeader{ name: "set-cookie"; value: "" })
-		15 => .Some(QpackHeader{ name: ":method"; value: "CONNECT" })
-		16 => .Some(QpackHeader{ name: ":method"; value: "DELETE" })
-		17 => .Some(QpackHeader{ name: ":method"; value: "GET" })
-		18 => .Some(QpackHeader{ name: ":method"; value: "HEAD" })
-		19 => .Some(QpackHeader{ name: ":method"; value: "OPTIONS" })
-		20 => .Some(QpackHeader{ name: ":method"; value: "POST" })
-		21 => .Some(QpackHeader{ name: ":method"; value: "PUT" })
-		22 => .Some(QpackHeader{ name: ":scheme"; value: "http" })
-		23 => .Some(QpackHeader{ name: ":scheme"; value: "https" })
-		24 => .Some(QpackHeader{ name: ":status"; value: "103" })
-		25 => .Some(QpackHeader{ name: ":status"; value: "200" })
-		26 => .Some(QpackHeader{ name: ":status"; value: "304" })
-		27 => .Some(QpackHeader{ name: ":status"; value: "404" })
-		28 => .Some(QpackHeader{ name: ":status"; value: "503" })
-		29 => .Some(QpackHeader{ name: "accept"; value: "*/*" })
-		30 => .Some(QpackHeader{ name: "accept"; value: "application/dns-message" })
-		31 => .Some(QpackHeader{ name: "accept-encoding"; value: "gzip, deflate, br" })
-		32 => .Some(QpackHeader{ name: "accept-ranges"; value: "bytes" })
-		33 => .Some(QpackHeader{ name: "access-control-allow-headers"; value: "cache-control" })
-		34 => .Some(QpackHeader{ name: "access-control-allow-headers"; value: "content-type" })
-		35 => .Some(QpackHeader{ name: "access-control-allow-origin"; value: "*" })
-		36 => .Some(QpackHeader{ name: "cache-control"; value: "max-age=0" })
-		37 => .Some(QpackHeader{ name: "cache-control"; value: "max-age=2592000" })
-		38 => .Some(QpackHeader{ name: "cache-control"; value: "max-age=604800" })
-		39 => .Some(QpackHeader{ name: "cache-control"; value: "no-cache" })
-		40 => .Some(QpackHeader{ name: "cache-control"; value: "no-store" })
-		41 => .Some(QpackHeader{ name: "cache-control"; value: "public, max-age=31536000" })
-		42 => .Some(QpackHeader{ name: "content-encoding"; value: "br" })
-		43 => .Some(QpackHeader{ name: "content-encoding"; value: "gzip" })
-		44 => .Some(QpackHeader{ name: "content-type"; value: "application/dns-message" })
-		45 => .Some(QpackHeader{ name: "content-type"; value: "application/javascript" })
-		46 => .Some(QpackHeader{ name: "content-type"; value: "application/json" })
-		47 => .Some(QpackHeader{ name: "content-type"; value: "application/x-www-form-urlencoded" })
-		48 => .Some(QpackHeader{ name: "content-type"; value: "image/gif" })
-		49 => .Some(QpackHeader{ name: "content-type"; value: "image/jpeg" })
-		50 => .Some(QpackHeader{ name: "content-type"; value: "image/png" })
-		51 => .Some(QpackHeader{ name: "content-type"; value: "text/css" })
-		52 => .Some(QpackHeader{ name: "content-type"; value: "text/html; charset=utf-8" })
-		53 => .Some(QpackHeader{ name: "content-type"; value: "text/plain" })
-		54 => .Some(QpackHeader{ name: "content-type"; value: "text/plain;charset=utf-8" })
-		55 => .Some(QpackHeader{ name: "range"; value: "bytes=0-" })
-		56 => .Some(QpackHeader{ name: "strict-transport-security"; value: "max-age=31536000" })
-		57 => .Some(QpackHeader{
-			name: "strict-transport-security"
-			value: "max-age=31536000; includesubdomains"
-		})
-		58 => .Some(QpackHeader{
-			name: "strict-transport-security"
-			value: "max-age=31536000; includesubdomains; preload"
-		})
-		59 => .Some(QpackHeader{ name: "vary"; value: "accept-encoding" })
-		60 => .Some(QpackHeader{ name: "vary"; value: "origin" })
-		61 => .Some(QpackHeader{ name: "x-content-type-options"; value: "nosniff" })
-		62 => .Some(QpackHeader{ name: "x-xss-protection"; value: "1; mode=block" })
-		63 => .Some(QpackHeader{ name: ":status"; value: "100" })
-		64 => .Some(QpackHeader{ name: ":status"; value: "204" })
-		65 => .Some(QpackHeader{ name: ":status"; value: "206" })
-		66 => .Some(QpackHeader{ name: ":status"; value: "302" })
-		67 => .Some(QpackHeader{ name: ":status"; value: "400" })
-		68 => .Some(QpackHeader{ name: ":status"; value: "403" })
-		69 => .Some(QpackHeader{ name: ":status"; value: "421" })
-		70 => .Some(QpackHeader{ name: ":status"; value: "425" })
-		71 => .Some(QpackHeader{ name: ":status"; value: "500" })
-		72 => .Some(QpackHeader{ name: "accept-language"; value: "" })
-		73 => .Some(QpackHeader{ name: "access-control-allow-credentials"; value: "FALSE" })
-		74 => .Some(QpackHeader{ name: "access-control-allow-credentials"; value: "TRUE" })
-		75 => .Some(QpackHeader{ name: "access-control-allow-headers"; value: "*" })
-		76 => .Some(QpackHeader{ name: "access-control-allow-methods"; value: "get" })
-		77 => .Some(QpackHeader{ name: "access-control-allow-methods"; value: "get, post, options" })
-		78 => .Some(QpackHeader{ name: "access-control-allow-methods"; value: "options" })
-		79 => .Some(QpackHeader{ name: "access-control-expose-headers"; value: "content-length" })
-		80 => .Some(QpackHeader{ name: "access-control-request-headers"; value: "content-type" })
-		81 => .Some(QpackHeader{ name: "access-control-request-method"; value: "get" })
-		82 => .Some(QpackHeader{ name: "access-control-request-method"; value: "post" })
-		83 => .Some(QpackHeader{ name: "alt-svc"; value: "clear" })
-		84 => .Some(QpackHeader{ name: "authorization"; value: "" })
-		85 => .Some(QpackHeader{
-			name: "content-security-policy"
-			value: "script-src 'none'; object-src 'none'; base-uri 'none'"
-		})
-		86 => .Some(QpackHeader{ name: "early-data"; value: "1" })
-		87 => .Some(QpackHeader{ name: "expect-ct"; value: "" })
-		88 => .Some(QpackHeader{ name: "forwarded"; value: "" })
-		89 => .Some(QpackHeader{ name: "if-range"; value: "" })
-		90 => .Some(QpackHeader{ name: "origin"; value: "" })
-		91 => .Some(QpackHeader{ name: "purpose"; value: "prefetch" })
-		92 => .Some(QpackHeader{ name: "server"; value: "" })
-		93 => .Some(QpackHeader{ name: "timing-allow-origin"; value: "*" })
-		94 => .Some(QpackHeader{ name: "upgrade-insecure-requests"; value: "1" })
-		95 => .Some(QpackHeader{ name: "user-agent"; value: "" })
-		96 => .Some(QpackHeader{ name: "x-forwarded-for"; value: "" })
-		97 => .Some(QpackHeader{ name: "x-frame-options"; value: "deny" })
-		98 => .Some(QpackHeader{ name: "x-frame-options"; value: "sameorigin" })
-		_ => .None
+	if index < 0 || index >= QPACK_STATIC_TABLE_LEN {
+		return .None
 	}
+	.Some(QpackHeader{ name: QPACK_STATIC_NAMES[index]; value: QPACK_STATIC_VALUES[index] })
 }
 
-/// Finds an exact `(name, value)` match or a name-only match in the 99-entry QPACK static table.
+/// Finds an exact `(name, value)` match or a name-only match in the 99-entry QPACK static table
+/// using O(1) length + first-byte dispatch (avoiding 99-entry linear scans on every header).
 /// Returns `(exactIdx, nameOnlyIdx)` where `-1` indicates no match.
 pub fun FindQpackStatic(name: String, value: String) -> struct(I64, I64) {
-	var nameIdx: I64 = -1
-	var i: I64 = 0
-	for i < QPACK_STATIC_TABLE_LEN {
-		if let .Some(e) = QpackStaticEntry(i) {
-			if e.name == name {
-				if e.value == value {
-					return .(i, i)
+	let nlen = name.Len()
+	if nlen < 3 || nlen > 32 {
+		return .(-1, -1)
+	}
+	let b0 = name.ByteAt(0)
+	if b0 == 0x3Au8 {
+		// Pseudo-headers: `:path` (5), `:method` (7), `:scheme` (7), `:status` (7), `:authority` (10)
+		if nlen == 5 && name == ":path" {
+			return if value == "/" { .(1, 1) } else { .(-1, 1) }
+		}
+		if nlen == 7 {
+			let b1 = name.ByteAt(1)
+			if b1 == 0x6Du8 && name == ":method" {
+				var i: I64 = 15
+				for i <= 21 {
+					if QPACK_STATIC_VALUES[i] == value {
+						return .(i, i)
+					}
+					i += 1
 				}
-				if nameIdx < 0 {
-					nameIdx = i
+				return .(-1, 15)
+			}
+			if b1 == 0x73u8 {
+				if name == ":scheme" {
+					if value == "http" {
+						return .(22, 22)
+					}
+					if value == "https" {
+						return .(23, 23)
+					}
+					return .(-1, 22)
+				}
+				if name == ":status" {
+					var i: I64 = 24
+					for i <= 28 {
+						if QPACK_STATIC_VALUES[i] == value {
+							return .(i, i)
+						}
+						i += 1
+					}
+					i = 63
+					for i <= 71 {
+						if QPACK_STATIC_VALUES[i] == value {
+							return .(i, i)
+						}
+						i += 1
+					}
+					return .(-1, 24)
 				}
 			}
+			return .(-1, -1)
 		}
-		i += 1
+		if nlen == 10 && name == ":authority" {
+			return if value == "" { .(0, 0) } else { .(-1, 0) }
+		}
+		return .(-1, -1)
 	}
-	.(-1, nameIdx)
+	if b0 == 0x63u8 {
+		// `cookie`, `content-type`, `cache-control`, `content-length`, `content-encoding`,
+		// `content-disposition`, `content-security-policy`
+		if nlen == 12 && name == "content-type" {
+			var i: I64 = 44
+			for i <= 54 {
+				if QPACK_STATIC_VALUES[i] == value {
+					return .(i, i)
+				}
+				i += 1
+			}
+			return .(-1, 44)
+		}
+		if nlen == 13 && name == "cache-control" {
+			var i: I64 = 36
+			for i <= 41 {
+				if QPACK_STATIC_VALUES[i] == value {
+					return .(i, i)
+				}
+				i += 1
+			}
+			return .(-1, 36)
+		}
+		if nlen == 14 && name == "content-length" {
+			return if value == "0" { .(4, 4) } else { .(-1, 4) }
+		}
+		if nlen == 16 && name == "content-encoding" {
+			if value == "br" {
+				return .(42, 42)
+			}
+			if value == "gzip" {
+				return .(43, 43)
+			}
+			return .(-1, 42)
+		}
+		if nlen == 6 && name == "cookie" {
+			return if value == "" { .(5, 5) } else { .(-1, 5) }
+		}
+		if nlen == 19 && name == "content-disposition" {
+			return if value == "" { .(3, 3) } else { .(-1, 3) }
+		}
+		if nlen == 23 && name == "content-security-policy" {
+			return if value == QPACK_STATIC_VALUES[85] {
+				.(85, 85)
+			} else {
+				.(-1, 85)
+			}
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x61u8 {
+		// `age`, `accept`, `alt-svc`, `authorization`, `accept-ranges`, `accept-encoding`,
+		// `accept-language`, `access-control-*`
+		if nlen == 15 {
+			if name == "accept-encoding" {
+				return if value == "gzip, deflate, br" {
+					.(31, 31)
+				} else {
+					.(-1, 31)
+				}
+			}
+			if name == "accept-language" {
+				return if value == "" { .(72, 72) } else { .(-1, 72) }
+			}
+			return .(-1, -1)
+		}
+		if nlen == 6 && name == "accept" {
+			if value == "*/*" {
+				return .(29, 29)
+			}
+			if value == "application/dns-message" {
+				return .(30, 30)
+			}
+			return .(-1, 29)
+		}
+		if nlen == 3 && name == "age" {
+			return if value == "0" { .(2, 2) } else { .(-1, 2) }
+		}
+		if nlen == 7 && name == "alt-svc" {
+			return if value == "clear" {
+				.(83, 83)
+			} else {
+				.(-1, 83)
+			}
+		}
+		if nlen == 13 {
+			if name == "accept-ranges" {
+				return if value == "bytes" {
+					.(32, 32)
+				} else {
+					.(-1, 32)
+				}
+			}
+			if name == "authorization" {
+				return if value == "" { .(84, 84) } else { .(-1, 84) }
+			}
+			return .(-1, -1)
+		}
+		if nlen == 27 && name == "access-control-allow-origin" {
+			return if value == "*" { .(35, 35) } else { .(-1, 35) }
+		}
+		if nlen == 28 {
+			if name == "access-control-allow-headers" {
+				if value == "cache-control" {
+					return .(33, 33)
+				}
+				if value == "content-type" {
+					return .(34, 34)
+				}
+				if value == "*" {
+					return .(75, 75)
+				}
+				return .(-1, 33)
+			}
+			if name == "access-control-allow-methods" {
+				if value == "get" {
+					return .(76, 76)
+				}
+				if value == "get, post, options" {
+					return .(77, 77)
+				}
+				if value == "options" {
+					return .(78, 78)
+				}
+				return .(-1, 76)
+			}
+			return .(-1, -1)
+		}
+		if nlen == 29 {
+			if name == "access-control-expose-headers" {
+				return if value == "content-length" {
+					.(79, 79)
+				} else {
+					.(-1, 79)
+				}
+			}
+			if name == "access-control-request-method" {
+				if value == "get" {
+					return .(81, 81)
+				}
+				if value == "post" {
+					return .(82, 82)
+				}
+				return .(-1, 81)
+			}
+			return .(-1, -1)
+		}
+		if nlen == 30 && name == "access-control-request-headers" {
+			return if value == "content-type" {
+				.(80, 80)
+			} else {
+				.(-1, 80)
+			}
+		}
+		if nlen == 32 && name == "access-control-allow-credentials" {
+			if value == "FALSE" {
+				return .(73, 73)
+			}
+			if value == "TRUE" {
+				return .(74, 74)
+			}
+			return .(-1, 73)
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x78u8 {
+		// `x-forwarded-for`, `x-frame-options`, `x-xss-protection`, `x-content-type-options`
+		if nlen == 15 {
+			if name == "x-forwarded-for" {
+				return if value == "" { .(96, 96) } else { .(-1, 96) }
+			}
+			if name == "x-frame-options" {
+				if value == "deny" {
+					return .(97, 97)
+				}
+				if value == "sameorigin" {
+					return .(98, 98)
+				}
+				return .(-1, 97)
+			}
+			return .(-1, -1)
+		}
+		if nlen == 16 && name == "x-xss-protection" {
+			return if value == "1; mode=block" {
+				.(62, 62)
+			} else {
+				.(-1, 62)
+			}
+		}
+		if nlen == 22 && name == "x-content-type-options" {
+			return if value == "nosniff" {
+				.(61, 61)
+			} else {
+				.(-1, 61)
+			}
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x73u8 {
+		if nlen == 6 && name == "server" {
+			return if value == "" { .(92, 92) } else { .(-1, 92) }
+		}
+		if nlen == 10 && name == "set-cookie" {
+			return if value == "" { .(14, 14) } else { .(-1, 14) }
+		}
+		if nlen == 25 && name == "strict-transport-security" {
+			if value == QPACK_STATIC_VALUES[56] {
+				return .(56, 56)
+			}
+			if value == QPACK_STATIC_VALUES[57] {
+				return .(57, 57)
+			}
+			if value == QPACK_STATIC_VALUES[58] {
+				return .(58, 58)
+			}
+			return .(-1, 56)
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x69u8 {
+		if nlen == 8 && name == "if-range" {
+			return if value == "" { .(89, 89) } else { .(-1, 89) }
+		}
+		if nlen == 13 && name == "if-none-match" {
+			return if value == "" { .(9, 9) } else { .(-1, 9) }
+		}
+		if nlen == 17 && name == "if-modified-since" {
+			return if value == "" { .(8, 8) } else { .(-1, 8) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x6Cu8 {
+		if nlen == 4 && name == "link" {
+			return if value == "" { .(11, 11) } else { .(-1, 11) }
+		}
+		if nlen == 8 && name == "location" {
+			return if value == "" { .(12, 12) } else { .(-1, 12) }
+		}
+		if nlen == 13 && name == "last-modified" {
+			return if value == "" { .(10, 10) } else { .(-1, 10) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x65u8 {
+		if nlen == 4 && name == "etag" {
+			return if value == "" { .(7, 7) } else { .(-1, 7) }
+		}
+		if nlen == 9 && name == "expect-ct" {
+			return if value == "" { .(87, 87) } else { .(-1, 87) }
+		}
+		if nlen == 10 && name == "early-data" {
+			return if value == "1" { .(86, 86) } else { .(-1, 86) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x72u8 {
+		if nlen == 5 && name == "range" {
+			return if value == "bytes=0-" {
+				.(55, 55)
+			} else {
+				.(-1, 55)
+			}
+		}
+		if nlen == 7 && name == "referer" {
+			return if value == "" { .(13, 13) } else { .(-1, 13) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x75u8 {
+		if nlen == 10 && name == "user-agent" {
+			return if value == "" { .(95, 95) } else { .(-1, 95) }
+		}
+		if nlen == 25 && name == "upgrade-insecure-requests" {
+			return if value == "1" { .(94, 94) } else { .(-1, 94) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x76u8 && nlen == 4 && name == "vary" {
+		if value == "accept-encoding" {
+			return .(59, 59)
+		}
+		if value == "origin" {
+			return .(60, 60)
+		}
+		return .(-1, 59)
+	}
+	if b0 == 0x64u8 && nlen == 4 && name == "date" {
+		return if value == "" { .(6, 6) } else { .(-1, 6) }
+	}
+	if b0 == 0x66u8 && nlen == 9 && name == "forwarded" {
+		return if value == "" { .(88, 88) } else { .(-1, 88) }
+	}
+	if b0 == 0x6Fu8 && nlen == 6 && name == "origin" {
+		return if value == "" { .(90, 90) } else { .(-1, 90) }
+	}
+	if b0 == 0x70u8 && nlen == 7 && name == "purpose" {
+		return if value == "prefetch" {
+			.(91, 91)
+		} else {
+			.(-1, 91)
+		}
+	}
+	if b0 == 0x74u8 && nlen == 19 && name == "timing-allow-origin" {
+		return if value == "*" { .(93, 93) } else { .(-1, 93) }
+	}
+	.(-1, -1)
 }
 
 /// RFC 9204 §3.2 FIFO QPACK Dynamic Table with strict byte-size eviction (`name.Len() + value.Len() + 32`).
@@ -328,10 +776,18 @@ pub fun DecodePrefixInt(buf: Slice[U8], off: I64, prefixBits: I64) -> struct(I64
 	.Ok(.(val, pos))
 }
 
-/// Encodes a list of HTTP/3 headers into a QPACK field section (RFC 9204 §4.5),
-/// utilizing both the 99-entry static table and the provided dynamic table.
-pub fun QpackEncodeHeaders(headers: List[QpackHeader], dynTable: QpackDynamicTable) -> List[U8] ! QuicError {
-	let body = List[U8].WithCapacity(headers.Len() * 24)
+/// Encodes a list of HTTP/3 headers into a QPACK field section directly into reusable `dst`
+/// (`dst` is cleared first), avoiding temporary body buffer allocations on the common path.
+pub fun QpackEncodeHeadersInto(
+	headers: List[QpackHeader],
+	dynTable: QpackDynamicTable,
+	dst: List[U8],
+) -> Unit ! QuicError {
+	dst.Clear()
+	dst.Reserve(headers.Len() * 20 + 8)
+	// Reserve 2 bytes for the common 2-byte Field Section Prefix (RIC=0 or 1-byte RIC + 1-byte DeltaBase).
+	dst.Push(0x00u8)
+	dst.Push(0x00u8)
 	var maxAbsUsed: I64 = -1
 	let base = dynTable.insertCount
 
@@ -341,77 +797,130 @@ pub fun QpackEncodeHeaders(headers: List[QpackHeader], dynTable: QpackDynamicTab
 		let st = FindQpackStatic(h.name, h.value)
 		if st.0 >= 0 {
 			// Indexed Field Line, Static (1 1 T=1 + 6-bit index)
-			AppendPrefixInt(body, 0xC0u8, 6, st.0)
+			AppendPrefixInt(dst, 0xC0u8, 6, st.0)
 		} else {
-			let dynAbs = dynTable.FindExact(h.name, h.value)
+			let dynAbs = if base > 0 {
+				dynTable.FindExact(h.name, h.value)
+			} else {
+				-1
+			}
 			if dynAbs >= 0 && dynAbs < base {
 				// Indexed Field Line, Dynamic (1 0 T=0 + 6-bit relative index)
 				let relIdx = base - dynAbs - 1
-				AppendPrefixInt(body, 0x80u8, 6, relIdx)
+				AppendPrefixInt(dst, 0x80u8, 6, relIdx)
 				if dynAbs > maxAbsUsed {
 					maxAbsUsed = dynAbs
 				}
 			} else if st.1 >= 0 {
 				// Literal Field Line With Name Reference, Static (0 1 N=0 T=1 + 4-bit index)
-				AppendPrefixInt(body, 0x50u8, 4, st.1)
+				AppendPrefixInt(dst, 0x50u8, 4, st.1)
 				let vb = h.value.Bytes()
-				AppendPrefixInt(body, 0x00u8, 7, vb.Len())
-				body.AppendSlice(vb)
+				AppendPrefixInt(dst, 0x00u8, 7, vb.Len())
+				if vb.Len() > 0 {
+					dst.AppendSlice(vb)
+				}
 			} else {
 				// Literal Field Line With Literal Name (0 0 1 N=0 H=0 + 3-bit name len)
 				let nb = h.name.Bytes()
 				let vb = h.value.Bytes()
-				AppendPrefixInt(body, 0x20u8, 3, nb.Len())
-				body.AppendSlice(nb)
-				AppendPrefixInt(body, 0x00u8, 7, vb.Len())
-				body.AppendSlice(vb)
+				AppendPrefixInt(dst, 0x20u8, 3, nb.Len())
+				if nb.Len() > 0 {
+					dst.AppendSlice(nb)
+				}
+				AppendPrefixInt(dst, 0x00u8, 7, vb.Len())
+				if vb.Len() > 0 {
+					dst.AppendSlice(vb)
+				}
 			}
 		}
 		i += 1
 	}
 
 	// RFC 9204 §4.5.1 Field Section Prefix: Required Insert Count + Sign/Delta Base
-	let out = List[U8].WithCapacity(body.Len() + 8)
-	let reqInsertCount = if maxAbsUsed >= 0 { maxAbsUsed + 1 } else { 0 }
-	if reqInsertCount == 0 {
-		out.Push(0x00u8)
-		out.Push(0x00u8)
-	} else {
-		let maxEntries = if dynTable.capacity >= 32 {
-			dynTable.capacity / 32
-		} else {
-			1
-		}
-		let encRic = reqInsertCount % (2 * maxEntries) + 1
-		AppendPrefixInt(out, 0x00u8, 8, encRic)
-		if base >= reqInsertCount {
-			AppendPrefixInt(out, 0x00u8, 7, base - reqInsertCount)
-		} else {
-			AppendPrefixInt(out, 0x80u8, 7, reqInsertCount - base - 1)
-		}
+	if maxAbsUsed < 0 {
+		return .Ok(.())
 	}
-	out.AppendSlice(body.AsSlice())
+	let reqInsertCount = maxAbsUsed + 1
+	let maxEntries = if dynTable.capacity >= 32 {
+		dynTable.capacity / 32
+	} else {
+		1
+	}
+	let encRic = reqInsertCount % (2 * maxEntries) + 1
+	let signMask: U8 = if base >= reqInsertCount {
+		0x00u8
+	} else {
+		0x80u8
+	}
+	let deltaBase = if base >= reqInsertCount {
+		base - reqInsertCount
+	} else {
+		reqInsertCount - base - 1
+	}
+	if encRic < 255 && deltaBase < 127 {
+		// Common fast path: patch the 2 reserved prefix bytes directly in place (0 extra allocs!).
+		dst[0] = encRic as U8
+		dst[1] = signMask | (deltaBase as U8)
+		return .Ok(.())
+	}
+	// Rare multi-byte prefix (> 2 bytes): build prefix and prepend before body.
+	let prefix = List[U8].WithCapacity(8)
+	AppendPrefixInt(prefix, 0x00u8, 8, encRic)
+	AppendPrefixInt(prefix, signMask, 7, deltaBase)
+	let bodyLen = dst.Len() - 2
+	let bodyCopy = List[U8].WithCapacity(bodyLen)
+	bodyCopy.AppendSlice(dst.AsSlice()[2..dst.Len()])
+	dst.Clear()
+	dst.AppendSlice(prefix.AsSlice())
+	dst.AppendSlice(bodyCopy.AsSlice())
+	.Ok(.())
+}
+
+/// Encodes a list of HTTP/3 headers into a QPACK field section (RFC 9204 §4.5),
+/// utilizing both the 99-entry static table and the provided dynamic table.
+pub fun QpackEncodeHeaders(headers: List[QpackHeader], dynTable: QpackDynamicTable) -> List[U8] ! QuicError {
+	let out = List[U8].WithCapacity(headers.Len() * 20 + 8)
+	try QpackEncodeHeadersInto(headers, dynTable, out)
 	.Ok(out)
 }
 
-/// Decodes a QPACK field section (RFC 9204 §4.5) using the 99-entry static table and `dynTable`.
-pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[QpackHeader] ! QuicError {
+/// Decodes a QPACK field section (RFC 9204 §4.5) into reusable `dst` (`dst` is cleared first).
+pub fun QpackDecodeHeadersInto(
+	raw: Slice[U8],
+	dynTable: QpackDynamicTable,
+	dst: List[QpackHeader],
+) -> Unit ! QuicError {
+	dst.Clear()
 	if raw.Len() < 2 {
 		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated QPACK header prefix"))
 	}
 	if raw.Len() > QPACK_MAX_SECTION_BYTES {
 		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK field section exceeds maximum size"))
 	}
-	let ricDec = try DecodePrefixInt(raw, 0, 8)
-	let encRic = ricDec.0
-	var off = ricDec.1
+	var encRic: I64 = 0
+	var off: I64 = 0
+	let b0 = raw[0] as I64
+	if b0 < 255 {
+		encRic = b0
+		off = 1
+	} else {
+		let ricDec = try DecodePrefixInt(raw, 0, 8)
+		encRic = ricDec.0
+		off = ricDec.1
+	}
 	if off >= raw.Len() {
 		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "missing QPACK delta base"))
 	}
-	let signBit = (raw[off] & 0x80u8) != 0u8
-	let dbDec = try DecodePrefixInt(raw, off, 7)
-	let deltaBase = dbDec.0
-	off = dbDec.1
+	let b1 = raw[off]
+	let signBit = (b1 & 0x80u8) != 0u8
+	var deltaBase: I64 = (b1 & 0x7Fu8) as I64
+	if deltaBase < 127 {
+		off += 1
+	} else {
+		let dbDec = try DecodePrefixInt(raw, off, 7)
+		deltaBase = dbDec.0
+		off = dbDec.1
+	}
 
 	var reqInsertCount: I64 = 0
 	if encRic > 0 {
@@ -445,10 +954,9 @@ pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[
 		reqInsertCount - deltaBase - 1
 	}
 
-	let headers: List[QpackHeader] = []
 	var decodedBytes: I64 = 0
 	for off < raw.Len() {
-		if headers.Len() >= QPACK_MAX_HEADERS {
+		if dst.Len() >= QPACK_MAX_HEADERS {
 			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK header count limit exceeded"))
 		}
 		let b = raw[off]
@@ -456,15 +964,21 @@ pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[
 		if (b & 0x80u8) != 0u8 {
 			// Indexed Field Line
 			let isStatic = (b & 0x40u8) != 0u8
-			let idxDec = try DecodePrefixInt(raw, off, 6)
-			off = idxDec.1
-			if isStatic {
-				match QpackStaticEntry(idxDec.0) {
-					.Some(h) => nextHdr = h
-					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static index"))
-				}
+			var idx = (b & 0x3Fu8) as I64
+			if idx < 63 {
+				off += 1
 			} else {
-				match dynTable.GetRelative(base, idxDec.0) {
+				let idxDec = try DecodePrefixInt(raw, off, 6)
+				idx = idxDec.0
+				off = idxDec.1
+			}
+			if isStatic {
+				if idx < 0 || idx >= QPACK_STATIC_TABLE_LEN {
+					return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static index"))
+				}
+				nextHdr = QpackHeader{ name: QPACK_STATIC_NAMES[idx]; value: QPACK_STATIC_VALUES[idx] }
+			} else {
+				match dynTable.GetRelative(base, idx) {
 					.Some(h) => nextHdr = h
 					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic index"))
 				}
@@ -472,15 +986,21 @@ pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[
 		} else if (b & 0x40u8) != 0u8 {
 			// Literal Field Line With Name Reference
 			let isStatic = (b & 0x10u8) != 0u8
-			let idxDec = try DecodePrefixInt(raw, off, 4)
-			off = idxDec.1
-			let name = if isStatic {
-				match QpackStaticEntry(idxDec.0) {
-					.Some(h) => h.name
-					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static name ref"))
-				}
+			var idx = (b & 0x0Fu8) as I64
+			if idx < 15 {
+				off += 1
 			} else {
-				match dynTable.GetRelative(base, idxDec.0) {
+				let idxDec = try DecodePrefixInt(raw, off, 4)
+				idx = idxDec.0
+				off = idxDec.1
+			}
+			let name = if isStatic {
+				if idx < 0 || idx >= QPACK_STATIC_TABLE_LEN {
+					return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static name ref"))
+				}
+				QPACK_STATIC_NAMES[idx]
+			} else {
+				match dynTable.GetRelative(base, idx) {
 					.Some(h) => h.name
 					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic name ref"))
 				}
@@ -502,8 +1022,15 @@ pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[
 		if decodedBytes > QPACK_MAX_SECTION_BYTES {
 			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK decoded field section exceeds budget"))
 		}
-		headers.Push(nextHdr)
+		dst.Push(nextHdr)
 	}
+	.Ok(.())
+}
+
+/// Decodes a QPACK field section (RFC 9204 §4.5) using the 99-entry static table and `dynTable`.
+pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[QpackHeader] ! QuicError {
+	let headers = List[QpackHeader].WithCapacity(8)
+	try QpackDecodeHeadersInto(raw, dynTable, headers)
 	.Ok(headers)
 }
 
