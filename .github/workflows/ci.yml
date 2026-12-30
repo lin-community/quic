@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.22.0-rc.1"
+  LIN_VERSION: "0.22.0-rc.2"
 
 jobs:
   check:
@@ -56,7 +56,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -147,10 +147,15 @@ jobs:
           print("Pure-Lin boundary & SAFETY scan passed.")
           PY
 
-      - name: Hard source file size gate (<=600L)
+      - name: Hard source file size (<=600L) & 0-TODO gate
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
+          if grep -RInE '\b(TODO|FIXME)\b' src --include='*.lin'; then
+            echo "ERROR: TODO/FIXME marker found in source"
+            exit 1
+          fi
           python3 - <<'PY'
           import pathlib, sys
           MAX_LINES = 600
@@ -168,5 +173,50 @@ jobs:
               for b in bad:
                   print(" ", b)
               sys.exit(1)
-          print("Hard <=600L file size gate passed.")
+          print("Hard <=600L & 0-TODO gate passed.")
           PY
+
+      - name: Linux --no-libc static ELF build verification (UDP sendmmsg/recvmmsg)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          lin check --target x86_64-linux --deny-warnings .
+          mkdir -p /tmp/quic_nolibc_probe/src
+          trap 'rm -rf /tmp/quic_nolibc_probe /tmp/quic_probe' EXIT
+          cat > /tmp/quic_nolibc_probe/lin.toml <<EOF
+          [package]
+          name = "quic_probe"
+          version = "0.1.0"
+          lin = ">=0.22.0-rc.2"
+          entry = "src"
+          license = "Apache-2.0"
+
+          [dependencies]
+          quic = { path = "$PWD" }
+          EOF
+          cat > /tmp/quic_nolibc_probe/src/main.lin <<'EOF'
+          import quic
+
+          pub fun Main() {
+          	let run = false
+          	if run {
+          		match quic.NativeUdpTransport.Bind("127.0.0.1:0", 10) {
+          			.Ok(t0) => {
+          				var tr = t0
+          				_ = tr.Capabilities()
+          				let pkts = List[Slice[U8]].New()
+          				pkts.Push(b"quic")
+          				_ = tr.SendBatch(pkts.AsSlice())
+          				let bufs = List[List[U8]].New()
+          				bufs.Push(List[U8].WithCapacity(64))
+          				_ = tr.RecvBatch(bufs.AsSlice(), 64)
+          				tr.Close()
+          			}
+          			.Err(_) => {}
+          		}
+          	}
+          }
+          EOF
+          lin build --target x86_64-linux --no-libc -o /tmp/quic_probe /tmp/quic_nolibc_probe
+          file /tmp/quic_probe | grep -q "statically linked"
