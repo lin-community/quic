@@ -1,0 +1,305 @@
+//! RFC 9000 §2-§4 QUIC Stream State, Out-of-Order Reassembly, and `QuicConnection` Stream Multiplexer.
+
+/// Pending out-of-order receive chunk for a QUIC stream.
+struct StreamChunk {
+	offset: U64
+	data: List[U8]
+}
+
+/// Per-stream send/receive buffer and flow-control state.
+pub struct QuicStreamState {
+	pub id: U64
+	pub sendOffset: U64
+	pub sendMaxData: U64
+	pub sendFin: Bool
+	pub sendResetCode: ?U64
+	pub recvOffset: U64
+	pub largestRecvOffset: U64 = 0u64
+	pub recvMaxData: U64
+	pub recvFinalSize: ?U64
+	pub recvFin: Bool
+	pub recvResetCode: ?U64
+	pub stopSendingCode: ?U64
+	pub readable: List[U8]
+	pub pendingWrite: List[U8]
+	pub pendingWriteFin: Bool
+	oooChunks: List[StreamChunk]
+}
+
+def QuicStreamState {
+	pub fun New(id: U64, sendMax: U64, recvMax: U64) -> QuicStreamState {
+		QuicStreamState{
+			id: id
+			sendOffset: 0u64
+			sendMaxData: sendMax
+			sendFin: false
+			sendResetCode: .None
+			recvOffset: 0u64
+			largestRecvOffset: 0u64
+			recvMaxData: recvMax
+			recvFinalSize: .None
+			recvFin: false
+			recvResetCode: .None
+			stopSendingCode: .None
+			readable: []
+			pendingWrite: []
+			pendingWriteFin: false
+			oooChunks: []
+		}
+	}
+
+	/// Inserts an incoming stream frame `(offset, fin, data)` with strict final-size and flow-control checks.
+	pub fun OnRecvData(var self, offset: U64, fin: Bool, data: Slice[U8]) -> Unit ! QuicError {
+		if offset > MAX_VARINT || data.Len() as U64 > MAX_VARINT - offset {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "stream offset + length exceeds 2^62 - 1"))
+		}
+		let endOff = offset + data.Len() as U64
+		if endOff > self.recvMaxData {
+			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "stream receive flow control limit exceeded"))
+		}
+		if let .Some(fs) = self.recvFinalSize {
+			if endOff > fs || (fin && endOff != fs) {
+				return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "conflicting stream final size"))
+			}
+		} else if fin {
+			if endOff < self.largestRecvOffset {
+				return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "stream final size smaller than received data"))
+			}
+			self.recvFinalSize = .Some(endOff)
+		}
+		if endOff > self.largestRecvOffset {
+			self.largestRecvOffset = endOff
+		}
+
+		if endOff <= self.recvOffset {
+			if let .Some(fs) = self.recvFinalSize {
+				if self.recvOffset == fs {
+					self.recvFin = true
+				}
+			}
+			return .Ok(.())
+		}
+
+		if offset <= self.recvOffset {
+			let skip = (self.recvOffset - offset) as I64
+			self.readable.AppendSlice(data[skip..data.Len()])
+			self.recvOffset = endOff
+		} else {
+			if self.oooChunks.Len() >= 256 {
+				return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "too many out-of-order stream chunks"))
+			}
+			let copy = List[U8].WithCapacity(data.Len())
+			copy.AppendSlice(data)
+			self.oooChunks.Push(StreamChunk{ offset: offset; data: copy })
+		}
+
+		// Drain contiguous out-of-order chunks
+		var progressed = true
+		for progressed {
+			progressed = false
+			let nextOoo: List[StreamChunk] = []
+			var i: I64 = 0
+			for i < self.oooChunks.Len() {
+				let ch = self.oooChunks[i]
+				let chEnd = ch.offset + ch.data.Len() as U64
+				if chEnd <= self.recvOffset {
+					progressed = true
+				} else if ch.offset <= self.recvOffset {
+					let skip = (self.recvOffset - ch.offset) as I64
+					self.readable.AppendSlice(ch.data.AsSlice()[skip..ch.data.Len()])
+					self.recvOffset = chEnd
+					progressed = true
+				} else {
+					nextOoo.Push(ch)
+				}
+				i += 1
+			}
+			self.oooChunks = nextOoo
+		}
+
+		if let .Some(fs) = self.recvFinalSize {
+			if self.recvOffset == fs {
+				self.recvFin = true
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Takes all currently contiguous readable bytes from this stream.
+	pub fun TakeReadable(var self) -> List[U8] {
+		let out = List[U8].WithCapacity(self.readable.Len())
+		out.AppendSlice(self.readable.AsSlice())
+		self.readable.Clear()
+		out
+	}
+}
+
+// --- Stream Multiplexer Operations on QuicConnection ---
+
+def QuicConnection {
+	/// Opens a new local bidirectional (`0, 4, 8...` for client; `1, 5, 9...` for server) or unidirectional stream.
+	pub fun OpenStream(var self, bidi: Bool) -> U64 ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.StreamState, ERR_STREAM_STATE_ERROR, "cannot open stream before handshake established"))
+		}
+		let sid: U64 = match self.role {
+			.Client => if bidi {
+				self.nextClientBidiId
+			} else {
+				self.nextClientUniId
+			}
+			.Server => if bidi {
+				self.nextServerBidiId
+			} else {
+				self.nextServerUniId
+			}
+		}
+		if sid > MAX_STREAM_ID {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
+		}
+		let ordinal = (sid >> 2u64) + 1u64
+		let maxAllowed = if bidi {
+			self.peerMaxStreamsBidi
+		} else {
+			self.peerMaxStreamsUni
+		}
+		if ordinal > maxAllowed {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "local stream limit exceeded"))
+		}
+		match self.role {
+			.Client => if bidi {
+				self.nextClientBidiId += 4u64
+			} else {
+				self.nextClientUniId += 4u64
+			}
+			.Server => if bidi {
+				self.nextServerBidiId += 4u64
+			} else {
+				self.nextServerUniId += 4u64
+			}
+		}
+		_ = self.EnsureStream(sid)
+		.Ok(sid)
+	}
+
+	fun CheckPeerStreamLimit(self, sid: U64) -> Unit ! QuicError {
+		if sid > MAX_STREAM_ID {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "stream ID exceeds 2^62 - 1"))
+		}
+		let isServerInit = (sid & 1u64) != 0u64
+		let isPeerInit = match self.role {
+			.Client => isServerInit
+			.Server => !isServerInit
+		}
+		if isPeerInit {
+			let isUni = (sid & 2u64) != 0u64
+			let ordinal = (sid >> 2u64) + 1u64
+			let limit = if isUni {
+				self.config.initialMaxStreamsUni
+			} else {
+				self.config.initialMaxStreamsBidi
+			}
+			if ordinal > limit {
+				return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "peer stream ID exceeds MAX_STREAMS limit"))
+			}
+		}
+		.Ok(.())
+	}
+
+	fun FindStreamIndex(self, sid: U64) -> I64 {
+		var i: I64 = 0
+		for i < self.streams.Len() {
+			if self.streams[i].id == sid {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun EnsureStream(var self, sid: U64) -> I64 {
+		let idx = self.FindStreamIndex(sid)
+		if idx >= 0 {
+			return idx
+		}
+		self.streams.Push(QuicStreamState.New(sid, self.config.initialMaxStreamData, self.config.initialMaxStreamData))
+		self.streams.Len() - 1
+	}
+
+	/// Queues `data` (and optional `fin`) for transmission on stream `sid`.
+	pub fun StreamWrite(var self, sid: U64, data: Slice[U8], fin: Bool) -> Unit ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.StreamState, ERR_STREAM_STATE_ERROR, "connection not established"))
+		}
+		if sid > MAX_STREAM_ID {
+			return .Err(QuicError.New(.StreamLimit, ERR_STREAM_LIMIT_ERROR, "oversized stream ID"))
+		}
+		let idx = self.EnsureStream(sid)
+		var st = self.streams[idx]
+		if st.sendResetCode.IsSome() {
+			return .Err(QuicError.New(.StreamState, ERR_STREAM_STATE_ERROR, "stream already reset"))
+		}
+		if st.sendOffset + st.pendingWrite.Len() as U64 + data.Len() as U64 > st.sendMaxData {
+			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "stream send flow control exceeded"))
+		}
+		if self.connSendData + data.Len() as U64 > self.connSendMaxData {
+			return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "connection send flow control exceeded"))
+		}
+		if data.Len() > 0 {
+			st.pendingWrite.AppendSlice(data)
+		}
+		if fin {
+			st.pendingWriteFin = true
+		}
+		self.streams[idx] = st
+		.Ok(.())
+	}
+
+	/// Reads available contiguous bytes from stream `sid` (`(bytes, fin)`).
+	pub fun StreamRead(var self, sid: U64) -> struct(List[U8], Bool) {
+		let idx = self.FindStreamIndex(sid)
+		if idx < 0 {
+			return .([], false)
+		}
+		var st = self.streams[idx]
+		let out = st.TakeReadable()
+		let fin = st.recvFin
+		self.streams[idx] = st
+		.(out, fin)
+	}
+
+	/// Returns all stream IDs that currently have unread bytes or FIN.
+	pub fun ReadableStreamIds(self) -> List[U64] {
+		let ids: List[U64] = []
+		var i: I64 = 0
+		for i < self.streams.Len() {
+			let st = self.streams[i]
+			if st.readable.Len() > 0 || st.recvFin {
+				ids.Push(st.id)
+			}
+			i += 1
+		}
+		ids
+	}
+
+	/// Sends `RESET_STREAM` on stream `sid`.
+	pub fun ResetStream(var self, sid: U64, appErrorCode: U64) -> Unit ! QuicError {
+		let idx = self.EnsureStream(sid)
+		var st = self.streams[idx]
+		st.sendResetCode = .Some(appErrorCode)
+		let finalSize = st.sendOffset
+		self.streams[idx] = st
+		self.pendingControlFrames.Push(.ResetStream(sid, appErrorCode, finalSize))
+		.Ok(.())
+	}
+
+	/// Sends `STOP_SENDING` on stream `sid`.
+	pub fun StopSending(var self, sid: U64, appErrorCode: U64) -> Unit ! QuicError {
+		let idx = self.EnsureStream(sid)
+		var st = self.streams[idx]
+		st.stopSendingCode = .Some(appErrorCode)
+		self.streams[idx] = st
+		self.pendingControlFrames.Push(.StopSending(sid, appErrorCode))
+		.Ok(.())
+	}
+}

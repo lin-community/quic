@@ -1,0 +1,258 @@
+//! RFC 9002 §5 RTT Estimator and §7 Congestion Control Strategy (NewReno / RFC 9438 Cubic + Pacing).
+
+/// RFC 9002 §6.1.2 timer granularity (`kGranularity = 1ms`).
+pub const K_GRANULARITY_MS: I64 = 1
+
+/// RFC 9002 §6.2.2 initial RTT (`kInitialRtt = 333ms`).
+pub const K_INITIAL_RTT_MS: I64 = 333
+
+/// Default maximum datagram size (`max_datagram_size = 1200`).
+pub const DEFAULT_MAX_DATAGRAM_SIZE: I64 = 1200
+
+/// RFC 9002 §5 RTT estimator (`latestRtt`, `smoothedRtt`, `rttVar`, `minRtt`).
+pub struct RttEstimator {
+	pub latestRttMs: I64
+	pub smoothedRttMs: I64
+	pub rttVarMs: I64
+	pub minRttMs: I64
+	pub hasSample: Bool
+	pub maxAckDelayMs: I64
+}
+
+def RttEstimator {
+	pub fun New() -> RttEstimator {
+		RttEstimator{
+			latestRttMs: K_INITIAL_RTT_MS
+			smoothedRttMs: K_INITIAL_RTT_MS
+			rttVarMs: K_INITIAL_RTT_MS / 2
+			minRttMs: 0
+			hasSample: false
+			maxAckDelayMs: 25
+		}
+	}
+
+	/// Updates RTT statistics from a new `latestRttMs` sample and peer `ackDelayMs` (RFC 9002 §5.3).
+	pub fun Update(var self, latestRttMs: I64, ackDelayMs: I64, handshakeConfirmed: Bool) {
+		let sample = if latestRttMs < 1 { 1 } else { latestRttMs }
+		self.latestRttMs = sample
+		if !self.hasSample {
+			self.minRttMs = sample
+			self.smoothedRttMs = sample
+			self.rttVarMs = sample / 2
+			self.hasSample = true
+			return
+		}
+		if sample < self.minRttMs {
+			self.minRttMs = sample
+		}
+		var adjDelay = ackDelayMs
+		if handshakeConfirmed && adjDelay > self.maxAckDelayMs {
+			adjDelay = self.maxAckDelayMs
+		}
+		var adjustedRtt = sample
+		if sample >= self.minRttMs + adjDelay {
+			adjustedRtt = sample - adjDelay
+		}
+		let diff = if self.smoothedRttMs >= adjustedRtt {
+			self.smoothedRttMs - adjustedRtt
+		} else {
+			adjustedRtt - self.smoothedRttMs
+		}
+		self.rttVarMs = (3 * self.rttVarMs + diff) / 4
+		self.smoothedRttMs = (7 * self.smoothedRttMs + adjustedRtt) / 8
+	}
+
+	/// Computes the RFC 9002 §6.2.1 Probe Timeout (PTO) duration in milliseconds.
+	pub fun PtoMs(self, ptoCount: I64) -> I64 {
+		let v4 = 4 * self.rttVarMs
+		let varPart = if v4 > K_GRANULARITY_MS {
+			v4
+		} else {
+			K_GRANULARITY_MS
+		}
+		let base = self.smoothedRttMs + varPart + self.maxAckDelayMs
+		let shift = if ptoCount < 0 {
+			0
+		} else if ptoCount > 8 {
+			8
+		} else {
+			ptoCount
+		}
+		base << shift
+	}
+
+	/// Computes the RFC 9002 §6.1.2 time loss threshold (`9/8 * max(srtt, latest_rtt)`).
+	pub fun LossDelayMs(self) -> I64 {
+		let mx = if self.smoothedRttMs > self.latestRttMs {
+			self.smoothedRttMs
+		} else {
+			self.latestRttMs
+		}
+		let d = mx * 9 / 8
+		if d > K_GRANULARITY_MS {
+			d
+		} else {
+			K_GRANULARITY_MS
+		}
+	}
+}
+
+/// Congestion control algorithm selector (Strategy pattern).
+pub enum CongestionAlgorithm {
+	NewReno
+	Cubic
+}
+
+def CongestionAlgorithm: Eq {
+	pub fun Eq(self, other: CongestionAlgorithm) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// RFC 9002 §7 Congestion Controller supporting both NewReno and Cubic plus Pacing.
+pub struct CongestionController {
+	pub algorithm: CongestionAlgorithm
+	pub maxDatagramSize: I64
+	pub cwnd: I64
+	pub ssthresh: I64
+	pub bytesInFlight: I64
+	pub recoveryStartMs: I64
+	pub cubicWMax: F64
+	pub cubicEpochStartMs: I64
+	pub cubicK: F64
+}
+
+fun CbrtApprox(x: F64) -> F64 {
+	if x <= 0.0 {
+		return 0.0
+	}
+	var g = if x > 1.0 { x / 3.0 } else { 1.0 }
+	var i: I64 = 0
+	for i < 12 {
+		g = (2.0 * g + x / (g * g)) / 3.0
+		i += 1
+	}
+	g
+}
+
+def CongestionController {
+	pub fun New(algorithm: CongestionAlgorithm, maxDatagramSize: I64) -> CongestionController {
+		let mss = if maxDatagramSize < 1200 {
+			1200
+		} else {
+			maxDatagramSize
+		}
+		let initialWindow = 10 * mss
+		CongestionController{
+			algorithm: algorithm
+			maxDatagramSize: mss
+			cwnd: initialWindow
+			ssthresh: 1_073_741_824
+			bytesInFlight: 0
+			recoveryStartMs: -1
+			cubicWMax: 0.0
+			cubicEpochStartMs: -1
+			cubicK: 0.0
+		}
+	}
+
+	pub fun MinWindow(self) -> I64 {
+		2 * self.maxDatagramSize
+	}
+
+	/// Returns how many additional bytes can be sent right now under `cwnd`.
+	pub fun AvailableWindow(self) -> I64 {
+		let rem = self.cwnd - self.bytesInFlight
+		if rem > 0 { rem } else { 0 }
+	}
+
+	/// Computes the recommended pacing rate in bytes/sec (`1.25 * cwnd / smoothedRtt`).
+	pub fun PacingRateBps(self, rtt: RttEstimator) -> I64 {
+		let srtt = if rtt.smoothedRttMs > 0 {
+			rtt.smoothedRttMs
+		} else {
+			1
+		}
+		self.cwnd * 1250 / srtt
+	}
+
+	pub fun OnPacketSent(var self, sentBytes: I64) {
+		self.bytesInFlight += sentBytes
+	}
+
+	fun OnCongestionAvoidanceNewReno(var self, sentBytes: I64) {
+		let inc = self.maxDatagramSize * sentBytes / self.cwnd
+		self.cwnd += if inc > 0 { inc } else { 1 }
+	}
+
+	fun OnCongestionAvoidanceCubic(var self, sentBytes: I64, nowMs: I64) {
+		if self.cubicEpochStartMs < 0 {
+			self.cubicEpochStartMs = nowMs
+			if self.cubicWMax <= 0.0 {
+				self.cubicWMax = self.cwnd as F64 / self.maxDatagramSize as F64
+			}
+			let curSegs = self.cwnd as F64 / self.maxDatagramSize as F64
+			let diff = if self.cubicWMax > curSegs {
+				self.cubicWMax - curSegs
+			} else {
+				0.0
+			}
+			self.cubicK = CbrtApprox(diff / 0.4)
+		}
+		let tSec = (nowMs - self.cubicEpochStartMs) as F64 / 1000.0
+		let dt = tSec - self.cubicK
+		let wCubicSegs = 0.4 * dt * dt * dt + self.cubicWMax
+		let wCubicBytes = (wCubicSegs * self.maxDatagramSize as F64) as I64
+		let renoInc = self.maxDatagramSize * sentBytes / self.cwnd
+		self.cwnd = if wCubicBytes > self.cwnd + renoInc {
+			wCubicBytes
+		} else {
+			self.cwnd + (if renoInc > 0 { renoInc } else { 1 })
+		}
+	}
+
+	pub fun OnPacketAcked(var self, sentBytes: I64, sentAtMs: I64, nowMs: I64) {
+		self.bytesInFlight -= sentBytes
+		if self.bytesInFlight < 0 {
+			self.bytesInFlight = 0
+		}
+		if self.recoveryStartMs >= 0 && sentAtMs <= self.recoveryStartMs {
+			return
+		}
+		if self.cwnd < self.ssthresh {
+			self.cwnd += sentBytes
+			return
+		}
+		match self.algorithm {
+			.NewReno => self.OnCongestionAvoidanceNewReno(sentBytes)
+			.Cubic => self.OnCongestionAvoidanceCubic(sentBytes, nowMs)
+		}
+	}
+
+	pub fun OnPacketsLost(var self, lostBytes: I64, largestLostSentAtMs: I64, nowMs: I64) {
+		self.bytesInFlight -= lostBytes
+		if self.bytesInFlight < 0 {
+			self.bytesInFlight = 0
+		}
+		if self.recoveryStartMs >= 0 && largestLostSentAtMs <= self.recoveryStartMs {
+			return
+		}
+		self.recoveryStartMs = nowMs
+		match self.algorithm {
+			.NewReno => {
+				self.ssthresh = self.cwnd / 2
+			}
+			.Cubic => {
+				self.cubicWMax = self.cwnd as F64 / self.maxDatagramSize as F64
+				self.cubicEpochStartMs = -1
+				// RFC 9438 beta_cubic = 0.7
+				self.ssthresh = self.cwnd * 7 / 10
+			}
+		}
+		let minW = self.MinWindow()
+		if self.ssthresh < minW {
+			self.ssthresh = minW
+		}
+		self.cwnd = self.ssthresh
+	}
+}

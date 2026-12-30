@@ -1,0 +1,310 @@
+//! RFC 9000 QUIC v1 Long/Short Packet Headers, Retry Packet Framing, and Structural Bounds Parsing.
+
+/// Maximum RFC 9000 Connection ID length in bytes (20 bytes).
+pub const MAX_CID_LEN: I64 = 20
+
+/// Minimum UDP payload size required for client Initial datagrams (RFC 9000 §14.1: 1200 bytes).
+pub const MIN_INITIAL_DATAGRAM_BYTES: I64 = 1200
+
+/// QUIC v1 Packet Type (RFC 9000 §17).
+pub enum PacketType {
+	Initial
+	ZeroRtt
+	Handshake
+	Retry
+	OneRtt
+}
+
+def PacketType: Eq {
+	pub fun Eq(self, other: PacketType) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// QUIC Packet Number Space (RFC 9000 §12.3).
+pub enum PacketSpace {
+	Initial
+	Handshake
+	ApplicationData
+}
+
+def PacketSpace: Eq {
+	pub fun Eq(self, other: PacketSpace) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// Parsed QUIC Long or Short Header metadata (before or after HP removal).
+pub struct PacketHeader {
+	pub packetType: PacketType
+	pub version: U32
+	pub dcid: List[U8]
+	pub scid: List[U8]
+	pub token: List[U8]
+	pub keyPhase: Bool
+	pub pnOffset: I64
+	pub payloadEnd: I64
+}
+
+/// Parsed Retry packet (RFC 9000 §17.2.5).
+pub struct RetryPacket {
+	pub version: U32
+	pub dcid: List[U8]
+	pub scid: List[U8]
+	pub token: List[U8]
+	pub integrityTag: List[U8]
+}
+
+/// Builds an RFC 9000 §17.2.5 Retry packet with an RFC 9001 §5.8 AES-128-GCM Integrity Tag.
+pub fun BuildRetryPacket(
+	origDcid: Slice[U8],
+	dcid: Slice[U8],
+	scid: Slice[U8],
+	token: Slice[U8],
+) -> List[U8] ! QuicError {
+	if dcid.Len() > MAX_CID_LEN || scid.Len() > MAX_CID_LEN || token.Len() == 0 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_PROTOCOL_VIOLATION, "invalid retry CID or empty token"))
+	}
+	let out = List[U8].WithCapacity(7 + dcid.Len() + scid.Len() + token.Len() + QUIC_AEAD_TAG_LEN)
+	// Long header (0x80) | Fixed bit (0x40) | Type Retry (0x30) = 0xF0
+	out.Push(0xF0u8)
+	AppendBeU32(out, QUIC_VERSION_1)
+	out.Push(dcid.Len() as U8)
+	out.AppendSlice(dcid)
+	out.Push(scid.Len() as U8)
+	out.AppendSlice(scid)
+	out.AppendSlice(token)
+	let tag = try ComputeRetryIntegrityTag(origDcid, out.AsSlice())
+	out.AppendSlice(tag.AsSlice())
+	.Ok(out)
+}
+
+/// Parses an RFC 9000 §17.2.5 Retry packet and verifies its RFC 9001 §5.8 Integrity Tag against `origDcid`.
+pub fun ParseAndVerifyRetryPacket(raw: Slice[U8], origDcid: Slice[U8]) -> RetryPacket ! QuicError {
+	if raw.Len() < 7 + QUIC_AEAD_TAG_LEN {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated retry packet"))
+	}
+	let first = raw[0]
+	if (first & 0xF0u8) != 0xF0u8 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "not a QUIC v1 Retry packet"))
+	}
+	let ver = try ReadBeU32(raw, 1)
+	if ver != QUIC_VERSION_1 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "unsupported QUIC version in Retry"))
+	}
+	var off: I64 = 5
+	let dcidLen = raw[off] as I64
+	off += 1
+	if dcidLen > MAX_CID_LEN || off + dcidLen >= raw.Len() {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid retry DCID length"))
+	}
+	let dcid = List[U8].WithCapacity(dcidLen)
+	dcid.AppendSlice(raw[off..off + dcidLen])
+	off += dcidLen
+
+	let scidLen = raw[off] as I64
+	off += 1
+	if scidLen > MAX_CID_LEN || off + scidLen + QUIC_AEAD_TAG_LEN >= raw.Len() {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid retry SCID or missing token"))
+	}
+	let scid = List[U8].WithCapacity(scidLen)
+	scid.AppendSlice(raw[off..off + scidLen])
+	off += scidLen
+
+	let tagStart = raw.Len() - QUIC_AEAD_TAG_LEN
+	let tokLen = tagStart - off
+	if tokLen <= 0 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "empty retry token"))
+	}
+	if !VerifyRetryIntegrityTag(origDcid, raw) {
+		return .Err(QuicError.New(.CryptoFailed, ERR_INVALID_TOKEN, "retry integrity tag verification failed"))
+	}
+	let token = List[U8].WithCapacity(tokLen)
+	token.AppendSlice(raw[off..tagStart])
+	let tag = List[U8].WithCapacity(QUIC_AEAD_TAG_LEN)
+	tag.AppendSlice(raw[tagStart..raw.Len()])
+	.Ok(RetryPacket{
+		version: ver
+		dcid: dcid
+		scid: scid
+		token: token
+		integrityTag: tag
+	})
+}
+
+/// Parses the unprotected structural prefix of a Long or Short QUIC v1 header (`shortDcidLen` is used for 1-RTT Short Headers).
+pub fun ParsePacketHeaderPrefix(raw: Slice[U8], shortDcidLen: I64) -> PacketHeader ! QuicError {
+	if raw.Len() < 2 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "empty or truncated QUIC packet"))
+	}
+	let first = raw[0]
+	if (first & 0x40u8) == 0u8 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "QUIC fixed bit (0x40) must be set"))
+	}
+	if (first & 0x80u8) != 0u8 {
+		if raw.Len() < 7 {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated long header"))
+		}
+		let ver = try ReadBeU32(raw, 1)
+		if ver != QUIC_VERSION_1 {
+			return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "unsupported QUIC version"))
+		}
+		let ptypeBits = (first >> 4u8) & 0x03u8
+		let ptype: PacketType = if ptypeBits == 0u8 {
+			.Initial
+		} else if ptypeBits == 1u8 {
+			.ZeroRtt
+		} else if ptypeBits == 2u8 {
+			.Handshake
+		} else {
+			.Retry
+		}
+		var off: I64 = 5
+		let dcidLen = raw[off] as I64
+		off += 1
+		if dcidLen > MAX_CID_LEN || off + dcidLen >= raw.Len() {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid DCID length"))
+		}
+		let dcid = List[U8].WithCapacity(dcidLen)
+		dcid.AppendSlice(raw[off..off + dcidLen])
+		off += dcidLen
+
+		let scidLen = raw[off] as I64
+		off += 1
+		if scidLen > MAX_CID_LEN || off + scidLen > raw.Len() {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid SCID length"))
+		}
+		let scid = List[U8].WithCapacity(scidLen)
+		scid.AppendSlice(raw[off..off + scidLen])
+		off += scidLen
+
+		if ptype == .Retry {
+			return .Ok(PacketHeader{
+				packetType: .Retry
+				version: ver
+				dcid: dcid
+				scid: scid
+				token: []
+				keyPhase: false
+				pnOffset: off
+				payloadEnd: raw.Len()
+			})
+		}
+
+		let token: List[U8] = []
+		if ptype == .Initial {
+			let tlenDec = try DecodeVarint(raw, off)
+			off = tlenDec.nextOffset
+			if tlenDec.value > 1024u64 || tlenDec.value > (raw.Len() - off) as U64 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid Initial token length"))
+			}
+			let tlen = tlenDec.value as I64
+			if tlen > 0 {
+				token.AppendSlice(raw[off..off + tlen])
+				off += tlen
+			}
+		}
+
+		let lenDec = try DecodeVarint(raw, off)
+		off = lenDec.nextOffset
+		if lenDec.value < 20u64 || lenDec.value > (raw.Len() - off) as U64 {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid Long Header payload length"))
+		}
+		let remLen = lenDec.value as I64
+		return .Ok(PacketHeader{
+			packetType: ptype
+			version: ver
+			dcid: dcid
+			scid: scid
+			token: token
+			keyPhase: false
+			pnOffset: off
+			payloadEnd: off + remLen
+		})
+	}
+
+	// Short Header (1-RTT)
+	if shortDcidLen < 0 || shortDcidLen > MAX_CID_LEN || 1 + shortDcidLen + 20 > raw.Len() {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated Short Header packet"))
+	}
+	let dcid = List[U8].WithCapacity(shortDcidLen)
+	if shortDcidLen > 0 {
+		dcid.AppendSlice(raw[1..1 + shortDcidLen])
+	}
+	.Ok(PacketHeader{
+		packetType: .OneRtt
+		version: QUIC_VERSION_1
+		dcid: dcid
+		scid: []
+		token: []
+		keyPhase: false
+		pnOffset: 1 + shortDcidLen
+		payloadEnd: raw.Len()
+	})
+}
+
+/// Zero-allocation structural header parser returning `(packetType, pnOffset, payloadEnd)`
+/// with the exact same RFC 9000 validation bounds as `ParsePacketHeaderPrefix`.
+pub fun ParsePacketHeaderBounds(raw: Slice[U8], shortDcidLen: I64) -> struct(PacketType, I64, I64) ! QuicError {
+	let n = raw.Len()
+	if n < 2 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "empty or truncated QUIC packet"))
+	}
+	let first = raw[0]
+	if (first & 0x40u8) == 0u8 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "QUIC fixed bit (0x40) must be set"))
+	}
+	if (first & 0x80u8) == 0u8 {
+		if shortDcidLen < 0 || shortDcidLen > MAX_CID_LEN || 1 + shortDcidLen + 20 > n {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated Short Header packet"))
+		}
+		return .Ok(.(PacketType.OneRtt, 1 + shortDcidLen, n))
+	}
+	if n < 7 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated long header"))
+	}
+	let ver = try ReadBeU32(raw, 1)
+	if ver != QUIC_VERSION_1 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "unsupported QUIC version"))
+	}
+	let ptypeBits = (first >> 4u8) & 0x03u8
+	let ptype: PacketType = if ptypeBits == 0u8 {
+		.Initial
+	} else if ptypeBits == 1u8 {
+		.ZeroRtt
+	} else if ptypeBits == 2u8 {
+		.Handshake
+	} else {
+		.Retry
+	}
+	var off: I64 = 5
+	let dcidLen = raw[off] as I64
+	off += 1
+	if dcidLen > MAX_CID_LEN || off + dcidLen >= n {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid DCID length"))
+	}
+	off += dcidLen
+	let scidLen = raw[off] as I64
+	off += 1
+	if scidLen > MAX_CID_LEN || off + scidLen > n {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid SCID length"))
+	}
+	off += scidLen
+	if ptype == .Retry {
+		return .Ok(.(PacketType.Retry, off, n))
+	}
+	if ptype == .Initial {
+		let tlenDec = try DecodeVarint(raw, off)
+		off = tlenDec.nextOffset
+		if tlenDec.value > 1024u64 || tlenDec.value > (n - off) as U64 {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid Initial token length"))
+		}
+		off += tlenDec.value as I64
+	}
+	let lenDec = try DecodeVarint(raw, off)
+	off = lenDec.nextOffset
+	if lenDec.value < 20u64 || lenDec.value > (n - off) as U64 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid Long Header payload length"))
+	}
+	.Ok(.(ptype, off, off + lenDec.value as I64))
+}

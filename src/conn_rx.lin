@@ -1,0 +1,481 @@
+//! Sans-IO QUIC Inbound Datagram Processing, Coalesced Packet Unprotection,
+//! Anti-Amplification / Retry Verification, NAT Migration, and Frame Dispatch.
+
+import std.crypto
+
+def QuicConnection {
+	/// Feeds an incoming raw UDP datagram from `fromAddr` at timestamp `nowMs` into the Sans-IO state machine.
+	/// May return an immediate Retry datagram if `requireRetry == true` and Initial lacks a valid Retry token.
+	pub fun OnDatagramReceived(
+		var self,
+		raw: Slice[U8],
+		fromAddr: String,
+		nowMs: I64,
+	) -> ?OutboundDatagram ! QuicError {
+		if raw.Len() < 2 {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "datagram too short"))
+		}
+		var creditedRecv = false
+
+		// Handle coalesced packets within a single UDP datagram (RFC 9000 §12.2).
+		var off: I64 = 0
+		for off < raw.Len() {
+			let slice = raw[off..raw.Len()]
+			let hdr = try ParsePacketHeaderPrefix(slice, self.localCid.Len())
+
+			if hdr.packetType == .ZeroRtt {
+				if !self.config.enable0Rtt || !self.config.allow0RttReplayGuardInstalled {
+					return .Err(QuicError.New(.ZeroRttRejected, ERR_PROTOCOL_VIOLATION, "0-RTT rejected (disabled by default)"))
+				}
+			}
+
+			if hdr.packetType == .Retry {
+				try self.OnRetryPacket(slice)
+				return .Ok(.None)
+			}
+
+			// Server first Initial handling + optional Retry issuance
+			if self.role == .Server && hdr.packetType == .Initial && self.initialClientKeys.IsNone() {
+				if let .Some(retryDgram) = try self.OnServerFirstInitial(raw.Len(), hdr, fromAddr, nowMs, var creditedRecv) {
+					return .Ok(.Some(retryDgram))
+				}
+			} else if !creditedRecv && !self.addressValidated {
+				self.bytesRecvBeforeValidation += raw.Len()
+				creditedRecv = true
+			}
+
+			let space: PacketSpace = match hdr.packetType {
+				.Initial => .Initial
+				.Handshake => .Handshake
+				_ => .ApplicationData
+			}
+			let rxKeys = try self.RxKeysForSpace(space)
+			let largestPn = match space {
+				.Initial => self.largestRecvInitial
+				.Handshake => self.largestRecvHandshake
+				.ApplicationData => self.largestRecvApp
+			}
+			let unp = try UnprotectPacket(slice, self.localCid.Len(), largestPn, rxKeys)
+			let frames = try DecodeFrames(unp.payload.AsSlice())
+
+			// Detect NAT rebinding / peer migration ONLY after AEAD authentication & frame decode succeed!
+			if self.state == .Established && hdr.packetType == .OneRtt && fromAddr != self.peerAddr {
+				self.OnPeerPathMigrated(fromAddr, raw.Len())
+			}
+
+			self.RecordReceivedPacketNumber(space, unp.packetNumber, unp.header.scid.AsSlice())
+
+			var ackEliciting = false
+			var fi: I64 = 0
+			for fi < frames.Len() {
+				if try self.DispatchFrame(space, frames[fi], nowMs) {
+					ackEliciting = true
+				}
+				fi += 1
+			}
+			if ackEliciting {
+				match space {
+					.Initial => self.needAckInitial = true
+					.Handshake => self.needAckHandshake = true
+					.ApplicationData => self.needAckApp = true
+				}
+			}
+			off += unp.consumedBytes
+		}
+		.Ok(.None)
+	}
+
+	fun OnRetryPacket(var self, slice: Slice[U8]) -> Unit ! QuicError {
+		if self.role != .Client {
+			return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "server received Retry packet"))
+		}
+		let retryPkt = try ParseAndVerifyRetryPacket(slice, self.origDcid.AsSlice())
+		self.remoteCid = CopyBytes(retryPkt.scid.AsSlice())
+		self.retryToken = CopyBytes(retryPkt.token.AsSlice())
+		self.DiscardInitialKeys()
+		let newInitKeys = try DeriveInitialKeyPair(self.remoteCid.AsSlice())
+		crypto.Zeroize(newInitKeys.initialSecret.AsSlice())
+		self.initialClientKeys = .Some(newInitKeys.clientKeys)
+		self.initialServerKeys = .Some(newInitKeys.serverKeys)
+		self.QueueClientHello()
+		.Ok(.())
+	}
+
+	fun OnServerFirstInitial(
+		var self,
+		rawLen: I64,
+		hdr: PacketHeader,
+		fromAddr: String,
+		nowMs: I64,
+		var creditedRecv: Bool,
+	) -> ?OutboundDatagram ! QuicError {
+		if rawLen < MIN_INITIAL_DATAGRAM_BYTES {
+			return .Err(QuicError.New(
+				.ProtocolViolation,
+				ERR_PROTOCOL_VIOLATION,
+				"client Initial datagram must be >= 1200 bytes (RFC 9000 §14.1)",
+			))
+		}
+		if !creditedRecv && !self.addressValidated {
+			self.bytesRecvBeforeValidation += rawLen
+			creditedRecv = true
+		}
+		if self.config.requireRetry {
+			var codec = RetryTokenCodec.New(self.config.retrySecret)
+			defer codec.Zeroize()
+			if hdr.token.Len() == 0 {
+				let tok = codec.Issue(fromAddr, hdr.dcid.AsSlice(), nowMs)
+				let retryBytes = try BuildRetryPacket(
+					hdr.dcid.AsSlice(),
+					hdr.scid.AsSlice(),
+					self.localCid.AsSlice(),
+					tok.AsSlice(),
+				)
+				if !self.addressValidated && retryBytes.Len() > self.RemainingAmplificationBudget() {
+					self.amplificationBlocks += 1
+					return .Err(QuicError.New(
+						.AmplificationBlocked,
+						ERR_PROTOCOL_VIOLATION,
+						"retry blocked by 3x anti-amplification budget",
+					))
+				}
+				self.bytesSentBeforeValidation += retryBytes.Len()
+				self.state = .RetrySent
+				return .Ok(.Some(OutboundDatagram{ peerAddr: fromAddr; bytes: retryBytes }))
+			}
+			let verifiedOrigDcid = try codec.Verify(hdr.token.AsSlice(), fromAddr, nowMs, self.config.retryTokenTtlMs)
+			self.origDcid = verifiedOrigDcid
+			self.addressValidated = true
+		} else {
+			self.origDcid = CopyBytes(hdr.dcid.AsSlice())
+		}
+		self.remoteCid = CopyBytes(hdr.scid.AsSlice())
+		self.peerAddr = fromAddr
+		let initKeys = try DeriveInitialKeyPair(hdr.dcid.AsSlice())
+		crypto.Zeroize(initKeys.initialSecret.AsSlice())
+		self.initialClientKeys = .Some(initKeys.clientKeys)
+		self.initialServerKeys = .Some(initKeys.serverKeys)
+		self.state = .Handshaking
+		.Ok(.None)
+	}
+
+	fun RxKeysForSpace(self, space: PacketSpace) -> QuicPacketKeys ! QuicError {
+		let opt: ?QuicPacketKeys = match space {
+			.Initial => if self.role == .Client {
+				self.initialServerKeys
+			} else {
+				self.initialClientKeys
+			}
+			.Handshake => if self.role == .Client {
+				self.hsServerKeys
+			} else {
+				self.hsClientKeys
+			}
+			.ApplicationData => if self.role == .Client {
+				self.appServerKeys
+			} else {
+				self.appClientKeys
+			}
+		}
+		match opt {
+			.Some(k) => .Ok(k)
+			.None => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "missing keys for packet space"))
+		}
+	}
+
+	fun OnPeerPathMigrated(var self, fromAddr: String, rawLen: I64) {
+		let chal = DeterministicArray8(var self.rngState)
+		self.pathValidation = PathValidationState{
+			candidateAddr: fromAddr
+			challenge: chal
+			pending: true
+			validated: false
+		}
+		self.pendingPathChallenge = .Some(chal)
+		self.peerAddr = fromAddr
+		self.migrationCount += 1
+		// RFC 9000 §9.3.1: enforce 3x anti-amplification on unvalidated migrated peer address
+		if self.role == .Server {
+			self.addressValidated = false
+			self.bytesRecvBeforeValidation = rawLen
+			self.bytesSentBeforeValidation = 0
+		}
+	}
+
+	fun RecordReceivedPacketNumber(var self, space: PacketSpace, pn: U64, scid: Slice[U8]) {
+		let pnI64 = pn as I64
+		match space {
+			.Initial => {
+				if pnI64 > self.largestRecvInitial {
+					self.largestRecvInitial = pnI64
+				}
+				if self.role == .Client && scid.Len() > 0 {
+					self.remoteCid = CopyBytes(scid)
+				}
+			}
+			.Handshake => {
+				if pnI64 > self.largestRecvHandshake {
+					self.largestRecvHandshake = pnI64
+				}
+				if self.role == .Server {
+					self.addressValidated = true
+					self.DiscardInitialKeys()
+				}
+			}
+			.ApplicationData => {
+				if pnI64 > self.largestRecvApp {
+					self.largestRecvApp = pnI64
+				}
+				RecordRecvPn(self.recvPnsApp, pn)
+			}
+		}
+	}
+
+	/// Validates packet-space permission (RFC 9000 §12.4 Table 3) and applies a single decoded frame.
+	/// Returns `true` if the frame is ack-eliciting.
+	fun DispatchFrame(var self, space: PacketSpace, f: QuicFrame, nowMs: I64) -> Bool ! QuicError {
+		if space != .ApplicationData {
+			match f {
+				.Padding(_) => {}
+				.Ping => {}
+				.Ack(_, _, _) => {}
+				.Crypto(_, _) => {}
+				.ConnectionClose(isApp, _, _, _) => {
+					if isApp {
+						return .Err(QuicError.New(
+							.ProtocolViolation,
+							ERR_PROTOCOL_VIOLATION,
+							"application CONNECTION_CLOSE forbidden in Initial/Handshake",
+						))
+					}
+				}
+				_ => return .Err(QuicError.New(
+					.ProtocolViolation,
+					ERR_PROTOCOL_VIOLATION,
+					"frame type forbidden in Initial/Handshake packet",
+				))
+			}
+		}
+		match f {
+			.Padding(_) => .Ok(false)
+			.Ack(la, ad, ranges) => {
+				let lost = self.recovery.OnAckReceived(space, la, ad as I64, ranges, nowMs, self.handshakeConfirmed)
+				var li: I64 = 0
+				for li < lost.Len() {
+					let lp = lost[li]
+					if lp.space == .ApplicationData {
+						var lf: I64 = 0
+						for lf < lp.payloadFrames.Len() {
+							self.pendingRetransmitApp.Push(lp.payloadFrames[lf])
+							lf += 1
+						}
+					}
+					li += 1
+				}
+				.Ok(false)
+			}
+			.Ping => .Ok(true)
+			.Crypto(_, data) => {
+				try self.ProcessCryptoBytes(space, data.AsSlice())
+				.Ok(true)
+			}
+			.Stream(sid, soff, fin, data) => {
+				try self.CheckPeerStreamLimit(sid)
+				let sidx = self.EnsureStream(sid)
+				var st = self.streams[sidx]
+				let prevLargest = st.largestRecvOffset
+				try st.OnRecvData(soff, fin, data.AsSlice())
+				let delta = if st.largestRecvOffset > prevLargest {
+					st.largestRecvOffset - prevLargest
+				} else {
+					0u64
+				}
+				if delta > self.connRecvMaxData - self.connRecvData {
+					return .Err(QuicError.New(.FlowControl, ERR_FLOW_CONTROL_ERROR, "connection receive flow control exceeded"))
+				}
+				self.streams[sidx] = st
+				self.connRecvData += delta
+				.Ok(true)
+			}
+			.MaxData(md) => {
+				if md > self.connSendMaxData {
+					self.connSendMaxData = md
+				}
+				.Ok(true)
+			}
+			.MaxStreamData(sid, md) => {
+				try self.CheckPeerStreamLimit(sid)
+				let sidx = self.EnsureStream(sid)
+				var st = self.streams[sidx]
+				if md > st.sendMaxData {
+					st.sendMaxData = md
+					self.streams[sidx] = st
+				}
+				.Ok(true)
+			}
+			.MaxStreams(bidi, maxS) => {
+				if bidi {
+					if maxS > self.peerMaxStreamsBidi {
+						self.peerMaxStreamsBidi = maxS
+					}
+				} else if maxS > self.peerMaxStreamsUni {
+					self.peerMaxStreamsUni = maxS
+				}
+				.Ok(true)
+			}
+			.DataBlocked(_) => {
+				self.connRecvMaxData += self.config.initialMaxData
+				self.pendingControlFrames.Push(.MaxData(self.connRecvMaxData))
+				.Ok(true)
+			}
+			.StreamDataBlocked(sid, _) => {
+				try self.CheckPeerStreamLimit(sid)
+				let sidx = self.EnsureStream(sid)
+				var st = self.streams[sidx]
+				st.recvMaxData += self.config.initialMaxStreamData
+				let nextMax = st.recvMaxData
+				self.streams[sidx] = st
+				self.pendingControlFrames.Push(.MaxStreamData(sid, nextMax))
+				.Ok(true)
+			}
+			.ResetStream(sid, ec, fs) => {
+				try self.CheckPeerStreamLimit(sid)
+				let sidx = self.EnsureStream(sid)
+				var st = self.streams[sidx]
+				if let .Some(existingFs) = st.recvFinalSize {
+					if existingFs != fs {
+						return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "RESET_STREAM conflicting final size"))
+					}
+				}
+				if fs < st.largestRecvOffset {
+					return .Err(QuicError.New(.StreamState, ERR_FINAL_SIZE_ERROR, "RESET_STREAM final size below received offset"))
+				}
+				st.recvResetCode = .Some(ec)
+				st.recvFinalSize = .Some(fs)
+				st.recvFin = true
+				self.streams[sidx] = st
+				.Ok(true)
+			}
+			.StopSending(sid, ec) => {
+				try self.CheckPeerStreamLimit(sid)
+				let sidx = self.EnsureStream(sid)
+				var st = self.streams[sidx]
+				st.stopSendingCode = .Some(ec)
+				self.streams[sidx] = st
+				.Ok(true)
+			}
+			.NewConnectionId(seq, retirePriorTo, cid, rtok) => {
+				try self.OnNewConnectionIdFrame(seq, retirePriorTo, cid, rtok)
+				.Ok(true)
+			}
+			.RetireConnectionId(seq) => {
+				if seq > self.localCidSeq {
+					return .Err(QuicError.New(
+						.ProtocolViolation,
+						ERR_PROTOCOL_VIOLATION,
+						"RETIRE_CONNECTION_ID for unissued sequence",
+					))
+				}
+				.Ok(true)
+			}
+			.PathChallenge(chal) => {
+				self.pendingPathResponse = .Some(chal)
+				.Ok(true)
+			}
+			.PathResponse(resp) => {
+				if self.pathValidation.pending && SlicesEq(resp.AsSlice(), self.pathValidation.challenge.AsSlice()) {
+					self.pathValidation.pending = false
+					self.pathValidation.validated = true
+					self.addressValidated = true
+				}
+				.Ok(true)
+			}
+			.HandshakeDone => {
+				if self.role == .Server {
+					return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "server received HANDSHAKE_DONE"))
+				}
+				self.handshakeConfirmed = true
+				self.state = .Established
+				self.DiscardInitialKeys()
+				self.DiscardHandshakeKeys()
+				.Ok(true)
+			}
+			.NewToken(tok) => {
+				if self.role == .Server {
+					return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "server received NEW_TOKEN"))
+				}
+				self.retryToken = tok
+				.Ok(true)
+			}
+			.ConnectionClose(_, ec, _, reason) => {
+				self.closeErrorCode = ec
+				self.closeReason = reason
+				self.state = .Closed
+				self.ZeroizeSecrets()
+				.Ok(false)
+			}
+		}
+	}
+
+	fun OnNewConnectionIdFrame(
+		var self,
+		seq: U64,
+		retirePriorTo: U64,
+		cid: List[U8],
+		rtok: Array[U8, 16],
+	) -> Unit ! QuicError {
+		if retirePriorTo > self.largestRetirePriorTo {
+			self.largestRetirePriorTo = retirePriorTo
+		}
+		var dupFound = false
+		var ci: I64 = 0
+		for ci < self.peerCids.Len() {
+			let existing = self.peerCids[ci]
+			if existing.seqNum == seq {
+				if !SlicesEq(existing.cid.AsSlice(), cid.AsSlice()) ||
+						!SlicesEq(existing.resetToken.AsSlice(), rtok.AsSlice()) {
+					return .Err(QuicError.New(
+						.ProtocolViolation,
+						ERR_PROTOCOL_VIOLATION,
+						"conflicting NEW_CONNECTION_ID for existing sequence",
+					))
+				}
+				dupFound = true
+				break
+			}
+			ci += 1
+		}
+		let kept: List[PeerCidEntry] = []
+		var activeCount: I64 = 0
+		var ri: I64 = 0
+		for ri < self.peerCids.Len() {
+			var ent = self.peerCids[ri]
+			if ent.seqNum < self.largestRetirePriorTo {
+				ent.retired = true
+			} else {
+				if !ent.retired {
+					activeCount += 1
+				}
+				kept.Push(ent)
+			}
+			ri += 1
+		}
+		self.peerCids = kept
+		if !dupFound && seq >= self.largestRetirePriorTo {
+			if activeCount + 1 > MAX_ACTIVE_CONNECTION_IDS {
+				return .Err(QuicError.New(
+					.ProtocolViolation,
+					ERR_CONNECTION_ID_LIMIT_ERROR,
+					"peer exceeded active_connection_id_limit",
+				))
+			}
+			self.peerCids.Push(PeerCidEntry{
+				seqNum: seq
+				cid: cid
+				resetToken: rtok
+				retired: false
+			})
+		}
+		.Ok(.())
+	}
+}

@@ -1,0 +1,555 @@
+//! Strict Sans-IO RFC 9000/9001/9002 QUIC v1 Connection State Machine:
+//! Configuration, State Representation, Key Lifecycle, Migration, Key Update, and Timeout Control.
+
+import std.crypto
+
+/// Default per-connection initial MAX_DATA flow control limit (1 MiB).
+pub const DEFAULT_INITIAL_MAX_DATA: U64 = 1_048_576u64
+
+/// Default per-stream initial MAX_STREAM_DATA flow control limit (256 KiB).
+pub const DEFAULT_INITIAL_MAX_STREAM_DATA: U64 = 262_144u64
+
+/// Default initial bidirectional stream concurrency limit.
+pub const DEFAULT_INITIAL_MAX_STREAMS_BIDI: U64 = 128u64
+
+/// Default initial unidirectional stream concurrency limit.
+pub const DEFAULT_INITIAL_MAX_STREAMS_UNI: U64 = 64u64
+
+/// RFC 9000 §8.1 strict anti-amplification factor (`<= 3x` bytes sent prior to address validation).
+pub const ANTI_AMPLIFICATION_FACTOR: I64 = 3
+
+/// RFC 9000 §5.1.1 maximum active peer Connection IDs stored per connection (anti-DoS bound).
+pub const MAX_ACTIVE_CONNECTION_IDS: I64 = 8
+
+/// Endpoint role (`Client` or `Server`).
+pub enum QuicRole {
+	Client
+	Server
+}
+
+def QuicRole: Eq {
+	pub fun Eq(self, other: QuicRole) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// QUIC connection lifecycle state.
+pub enum QuicConnState {
+	Idle
+	RetrySent
+	Handshaking
+	Established
+	Closing
+	Closed
+}
+
+def QuicConnState: Eq {
+	pub fun Eq(self, other: QuicConnState) -> Bool {
+		self as I64 == other as I64
+	}
+}
+
+/// Configuration for a `QuicConnection` endpoint.
+pub struct QuicConfig {
+	pub serverName: String = "localhost"
+	pub alpn: String = "h3"
+	pub requireRetry: Bool = false
+	pub enable0Rtt: Bool = false
+	pub allow0RttReplayGuardInstalled: Bool = false
+	pub initialMaxData: U64 = DEFAULT_INITIAL_MAX_DATA
+	pub initialMaxStreamData: U64 = DEFAULT_INITIAL_MAX_STREAM_DATA
+	pub initialMaxStreamsBidi: U64 = DEFAULT_INITIAL_MAX_STREAMS_BIDI
+	pub initialMaxStreamsUni: U64 = DEFAULT_INITIAL_MAX_STREAMS_UNI
+	pub congestionAlgorithm: CongestionAlgorithm = .Cubic
+	pub retryTokenTtlMs: I64 = 30_000
+	pub retrySecret: Array[U8, 32] = Array.Zero()
+	pub serverEd25519Seed: Array[U8, 32] = Array.Zero()
+	pub expectedServerEd25519Pub: ?Array[U8, 32] = .None
+	pub cipherSuite: QuicCipherSuite = .Aes128GcmSha256
+}
+
+def QuicConfig {
+	pub fun DefaultClient(serverName: String) -> QuicConfig {
+		QuicConfig{ serverName: serverName }
+	}
+
+	pub fun DefaultServer(ed25519Seed: Array[U8, 32], retrySecret: Array[U8, 32]) -> QuicConfig {
+		QuicConfig{ serverEd25519Seed: ed25519Seed; retrySecret: retrySecret }
+	}
+
+	/// Validates security invariants (0-RTT is strictly OFF unless anti-replay guard is explicitly installed).
+	pub fun Validate(self) -> Unit ! QuicError {
+		if self.enable0Rtt && !self.allow0RttReplayGuardInstalled {
+			return .Err(QuicError.New(
+				.ZeroRttRejected,
+				ERR_PROTOCOL_VIOLATION,
+				"0-RTT early data is disabled by default and requires an explicit anti-replay guard",
+			))
+		}
+		.Ok(.())
+	}
+}
+
+/// Issued Connection ID entry (RFC 9000 §5.1).
+pub struct PeerCidEntry {
+	pub seqNum: U64
+	pub cid: List[U8]
+	pub resetToken: Array[U8, 16]
+	pub retired: Bool
+}
+
+/// Active path validation state for connection migration (RFC 9000 §8.2).
+pub struct PathValidationState {
+	pub candidateAddr: String
+	pub challenge: Array[U8, 8]
+	pub pending: Bool
+	pub validated: Bool
+}
+
+/// Strict Sans-IO RFC 9000/9001/9002 QUIC v1 Connection.
+pub struct QuicConnection {
+	pub role: QuicRole
+	pub config: QuicConfig
+	pub state: QuicConnState
+	pub peerAddr: String
+	pub localCid: List[U8]
+	pub remoteCid: List[U8]
+	pub origDcid: List[U8]
+	pub retryToken: List[U8]
+	pub negotiatedAlpn: String
+
+	// Anti-amplification tracking (RFC 9000 §8.1)
+	pub addressValidated: Bool
+	pub bytesRecvBeforeValidation: I64
+	pub bytesSentBeforeValidation: I64
+	pub amplificationBlocks: I64
+
+	// Keys per encryption level
+	initialClientKeys: ?QuicPacketKeys
+	initialServerKeys: ?QuicPacketKeys
+	hsClientKeys: ?QuicPacketKeys
+	hsServerKeys: ?QuicPacketKeys
+	appClientKeys: ?QuicPacketKeys
+	appServerKeys: ?QuicPacketKeys
+	pub keyPhase: Bool
+
+	// TLS 1.3 handshake state (X25519 + Ed25519 + HKDF-SHA256)
+	localEcdhPriv: Array[U8, 32]
+	localEcdhPub: Array[U8, 32]
+	peerEcdhPub: Array[U8, 32]
+	hsTranscript: List[U8]
+	handshakeConfirmed: Bool
+	sentClientInitial: Bool
+	sentServerHandshake: Bool
+	sentClientFinished: Bool
+
+	// Packet numbers & ACK tracking
+	nextPnInitial: U64
+	nextPnHandshake: U64
+	nextPnApp: U64
+	largestRecvInitial: I64
+	largestRecvHandshake: I64
+	largestRecvApp: I64
+	recvPnsApp: List[U64]
+	needAckInitial: Bool
+	needAckHandshake: Bool
+	needAckApp: Bool
+
+	// RFC 9002 loss detection & congestion control
+	pub recovery: LossDetectionState
+
+	// Connection-level flow control & streams
+	pub connSendMaxData: U64
+	pub connSendData: U64
+	pub connRecvMaxData: U64
+	pub connRecvData: U64
+	pub peerMaxStreamsBidi: U64 = 100u64
+	pub peerMaxStreamsUni: U64 = 100u64
+	nextClientBidiId: U64
+	nextClientUniId: U64
+	nextServerBidiId: U64
+	nextServerUniId: U64
+	streams: List[QuicStreamState]
+
+	// Connection Migration & CID pool
+	pub peerCids: List[PeerCidEntry]
+	pub localCidSeq: U64
+	largestRetirePriorTo: U64 = 0u64
+	pub pathValidation: PathValidationState
+	pub migrationCount: I64
+	pendingPathChallenge: ?Array[U8, 8]
+	pendingPathResponse: ?Array[U8, 8]
+	pendingControlFrames: List[QuicFrame]
+	pendingCryptoInitial: List[U8]
+	pendingCryptoHandshake: List[U8]
+	pendingRetransmitApp: List[QuicFrame]
+	closeErrorCode: U64
+	closeReason: String
+	rngState: U64
+}
+
+fun DeterministicBytes(var rng: U64, n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		out.Push(((rng >> 33u64) & 0xFFu64) as U8)
+		i += 1
+	}
+	out
+}
+
+fun DeterministicArray32(var rng: U64) -> Array[U8, 32] {
+	var arr: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		arr[i] = ((rng >> 33u64) & 0xFFu64) as U8
+		i += 1
+	}
+	arr
+}
+
+fun DeterministicArray8(var rng: U64) -> Array[U8, 8] {
+	var arr: Array[U8, 8] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		arr[i] = ((rng >> 33u64) & 0xFFu64) as U8
+		i += 1
+	}
+	arr
+}
+
+fun DeterministicArray16(var rng: U64) -> Array[U8, 16] {
+	var arr: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+		arr[i] = ((rng >> 33u64) & 0xFFu64) as U8
+		i += 1
+	}
+	arr
+}
+
+fun CopyBytes(s: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s)
+	out
+}
+
+fun SlicesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun InitBaseConnection(
+	role: QuicRole,
+	state: QuicConnState,
+	peerAddr: String,
+	cfg: QuicConfig,
+	localCid: List[U8],
+	remoteCid: List[U8],
+	origDcid: List[U8],
+	addressValidated: Bool,
+	initClientKeys: ?QuicPacketKeys,
+	initServerKeys: ?QuicPacketKeys,
+	ecdhPriv: Array[U8, 32],
+	ecdhPub: Array[U8, 32],
+	rng: U64,
+) -> QuicConnection {
+	QuicConnection{
+		role: role
+		config: cfg
+		state: state
+		peerAddr: peerAddr
+		localCid: localCid
+		remoteCid: remoteCid
+		origDcid: origDcid
+		retryToken: []
+		negotiatedAlpn: cfg.alpn
+		addressValidated: addressValidated
+		bytesRecvBeforeValidation: 0
+		bytesSentBeforeValidation: 0
+		amplificationBlocks: 0
+		initialClientKeys: initClientKeys
+		initialServerKeys: initServerKeys
+		hsClientKeys: .None
+		hsServerKeys: .None
+		appClientKeys: .None
+		appServerKeys: .None
+		keyPhase: false
+		localEcdhPriv: ecdhPriv
+		localEcdhPub: ecdhPub
+		peerEcdhPub: Array.Zero()
+		hsTranscript: []
+		handshakeConfirmed: false
+		sentClientInitial: false
+		sentServerHandshake: false
+		sentClientFinished: false
+		nextPnInitial: 0u64
+		nextPnHandshake: 0u64
+		nextPnApp: 0u64
+		largestRecvInitial: -1
+		largestRecvHandshake: -1
+		largestRecvApp: -1
+		recvPnsApp: []
+		needAckInitial: false
+		needAckHandshake: false
+		needAckApp: false
+		recovery: LossDetectionState.New(cfg.congestionAlgorithm)
+		connSendMaxData: cfg.initialMaxData
+		connSendData: 0u64
+		connRecvMaxData: cfg.initialMaxData
+		connRecvData: 0u64
+		peerMaxStreamsBidi: cfg.initialMaxStreamsBidi
+		peerMaxStreamsUni: cfg.initialMaxStreamsUni
+		nextClientBidiId: 0u64
+		nextClientUniId: 2u64
+		nextServerBidiId: 1u64
+		nextServerUniId: 3u64
+		streams: []
+		peerCids: []
+		localCidSeq: 0u64
+		largestRetirePriorTo: 0u64
+		pathValidation: PathValidationState{
+			candidateAddr: ""
+			challenge: Array.Zero()
+			pending: false
+			validated: true
+		}
+		migrationCount: 0
+		pendingPathChallenge: .None
+		pendingPathResponse: .None
+		pendingControlFrames: []
+		pendingCryptoInitial: []
+		pendingCryptoHandshake: []
+		pendingRetransmitApp: []
+		closeErrorCode: 0u64
+		closeReason: ""
+		rngState: rng
+	}
+}
+
+def QuicConnection {
+	/// Creates a new Sans-IO QUIC v1 client connection targeting `peerAddr`.
+	pub fun NewClient(peerAddr: String, cfg: QuicConfig, seed: U64) -> QuicConnection ! QuicError {
+		try cfg.Validate()
+		var rng = if seed == 0u64 {
+			0xCAFEBABE12345678u64
+		} else {
+			seed
+		}
+		let localCid = DeterministicBytes(var rng, 8)
+		let origDcid = DeterministicBytes(var rng, 8)
+		let ecdhPriv = DeterministicArray32(var rng)
+		let ecdhPub = crypto.X25519Basepoint(ecdhPriv)
+		let initKeys = try DeriveInitialKeyPair(origDcid.AsSlice())
+		crypto.Zeroize(initKeys.initialSecret.AsSlice())
+
+		var conn = InitBaseConnection(
+			.Client,
+			.Handshaking,
+			peerAddr,
+			cfg,
+			localCid,
+			CopyBytes(origDcid.AsSlice()),
+			origDcid,
+			true,
+			.Some(initKeys.clientKeys),
+			.Some(initKeys.serverKeys),
+			ecdhPriv,
+			ecdhPub,
+			rng,
+		)
+		conn.QueueClientHello()
+		.Ok(conn)
+	}
+
+	/// Creates a new Sans-IO QUIC v1 server connection for an incoming `peerAddr`.
+	pub fun NewServer(peerAddr: String, cfg: QuicConfig, seed: U64) -> QuicConnection ! QuicError {
+		try cfg.Validate()
+		var rng = if seed == 0u64 {
+			0xDEADBEEF87654321u64
+		} else {
+			seed
+		}
+		let localCid = DeterministicBytes(var rng, 8)
+		let ecdhPriv = DeterministicArray32(var rng)
+		let ecdhPub = crypto.X25519Basepoint(ecdhPriv)
+
+		.Ok(InitBaseConnection(.Server, .Idle, peerAddr, cfg, localCid, [], [], false, .None, .None, ecdhPriv, ecdhPub, rng))
+	}
+
+	/// Remaining outbound byte allowance under RFC 9000 §8.1 3x anti-amplification rule.
+	pub fun RemainingAmplificationBudget(self) -> I64 {
+		if self.addressValidated {
+			return 1_073_741_824
+		}
+		let cappedRecv = if self.bytesRecvBeforeValidation > 350_000_000 {
+			350_000_000
+		} else {
+			self.bytesRecvBeforeValidation
+		}
+		let limit = cappedRecv * ANTI_AMPLIFICATION_FACTOR
+		let rem = limit - self.bytesSentBeforeValidation
+		if rem > 0 { rem } else { 0 }
+	}
+
+	pub fun IsEstablished(self) -> Bool {
+		self.state == .Established
+	}
+
+	/// Volatile-zeroizes and discards Initial packet protection keys (RFC 9001 §4.9.1).
+	pub fun DiscardInitialKeys(var self) {
+		if let .Some(ck) = self.initialClientKeys {
+			var ckm = ck
+			ckm.Zeroize()
+			self.initialClientKeys = .Some(ckm)
+			self.initialClientKeys = .None
+		}
+		if let .Some(sk) = self.initialServerKeys {
+			var skm = sk
+			skm.Zeroize()
+			self.initialServerKeys = .Some(skm)
+			self.initialServerKeys = .None
+		}
+	}
+
+	/// Volatile-zeroizes and discards Handshake packet protection keys (RFC 9001 §4.9.2).
+	pub fun DiscardHandshakeKeys(var self) {
+		if let .Some(ck) = self.hsClientKeys {
+			var ckm = ck
+			ckm.Zeroize()
+			self.hsClientKeys = .Some(ckm)
+			self.hsClientKeys = .None
+		}
+		if let .Some(sk) = self.hsServerKeys {
+			var skm = sk
+			skm.Zeroize()
+			self.hsServerKeys = .Some(skm)
+			self.hsServerKeys = .None
+		}
+	}
+
+	/// Volatile-zeroizes all cryptographic secrets held by this connection (Initial, Handshake,
+	/// 1-RTT packet keys, X25519 private key, Retry secret, Ed25519 seed, and handshake transcript).
+	pub fun ZeroizeSecrets(var self) {
+		self.DiscardInitialKeys()
+		self.DiscardHandshakeKeys()
+		if let .Some(ck) = self.appClientKeys {
+			var ckm = ck
+			ckm.Zeroize()
+			self.appClientKeys = .Some(ckm)
+			self.appClientKeys = .None
+		}
+		if let .Some(sk) = self.appServerKeys {
+			var skm = sk
+			skm.Zeroize()
+			self.appServerKeys = .Some(skm)
+			self.appServerKeys = .None
+		}
+		crypto.Zeroize(self.localEcdhPriv.AsSlice())
+		crypto.Zeroize(self.config.retrySecret.AsSlice())
+		crypto.Zeroize(self.config.serverEd25519Seed.AsSlice())
+		crypto.Zeroize(self.hsTranscript.AsSlice())
+		self.hsTranscript.Clear()
+	}
+
+	/// Issues a fresh `NEW_CONNECTION_ID` to the peer for seamless connection migration.
+	pub fun IssueNewConnectionId(var self) -> List[U8] {
+		self.localCidSeq += 1u64
+		let cid = DeterministicBytes(var self.rngState, 8)
+		let rtok = DeterministicArray16(var self.rngState)
+		self.pendingControlFrames.Push(.NewConnectionId(self.localCidSeq, 0u64, cid, rtok))
+		cid
+	}
+
+	/// Initiates active client-side connection migration to a new CID / peer path, sending `PATH_CHALLENGE`.
+	pub fun MigratePath(var self, newPeerAddr: String) -> Unit ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.PathValidationFailed, ERR_PROTOCOL_VIOLATION, "cannot migrate before established"))
+		}
+		var i: I64 = 0
+		for i < self.peerCids.Len() {
+			if !self.peerCids[i].retired {
+				self.remoteCid = CopyBytes(self.peerCids[i].cid.AsSlice())
+				break
+			}
+			i += 1
+		}
+		let chal = DeterministicArray8(var self.rngState)
+		self.pathValidation = PathValidationState{
+			candidateAddr: newPeerAddr
+			challenge: chal
+			pending: true
+			validated: false
+		}
+		self.peerAddr = newPeerAddr
+		self.pendingPathChallenge = .Some(chal)
+		.Ok(.())
+	}
+
+	/// Initiates an RFC 9001 §6 1-RTT Key Update (`quic ku`), volatile-zeroizing the retired key generation.
+	pub fun TriggerKeyUpdate(var self) -> Unit ! QuicError {
+		if self.state != .Established {
+			return .Err(QuicError.New(.CryptoFailed, ERR_KEY_UPDATE_ERROR, "key update requires established 1-RTT state"))
+		}
+		var nextCk: ?QuicPacketKeys = .None
+		var nextSk: ?QuicPacketKeys = .None
+		if let .Some(ck) = self.appClientKeys {
+			nextCk = .Some(try ck.NextGeneration())
+		}
+		if let .Some(sk) = self.appServerKeys {
+			nextSk = .Some(try sk.NextGeneration())
+		}
+		if let .Some(oldCk) = self.appClientKeys {
+			var ock = oldCk
+			ock.Zeroize()
+		}
+		if let .Some(oldSk) = self.appServerKeys {
+			var osk = oldSk
+			osk.Zeroize()
+		}
+		self.appClientKeys = nextCk
+		self.appServerKeys = nextSk
+		self.keyPhase = !self.keyPhase
+		.Ok(.())
+	}
+
+	/// Gracefully closes the connection with `CONNECTION_CLOSE`.
+	pub fun Close(var self, isApp: Bool, errCode: U64, reason: String) {
+		self.closeErrorCode = errCode
+		self.closeReason = reason
+		self.pendingControlFrames.Push(.ConnectionClose(isApp, errCode, 0u64, reason))
+		self.state = .Closing
+	}
+
+	/// Triggers RFC 9002 PTO timeout checks at `nowMs` and queues any lost/probe frames for retransmission.
+	pub fun OnTimeout(var self, nowMs: I64) {
+		let probes = self.recovery.OnLossDetectionTimeout(nowMs)
+		var i: I64 = 0
+		for i < probes.Len() {
+			let sp = probes[i]
+			if sp.space == .ApplicationData {
+				var fi: I64 = 0
+				for fi < sp.payloadFrames.Len() {
+					self.pendingRetransmitApp.Push(sp.payloadFrames[fi])
+					fi += 1
+				}
+			} else if sp.space == .Initial && self.role == .Client && !self.handshakeConfirmed {
+				self.sentClientInitial = false
+			}
+			i += 1
+		}
+	}
+}

@@ -1,0 +1,366 @@
+//! RFC 9204 QPACK 99-Entry Static Table and Bounded FIFO Dynamic Table.
+
+/// Single HTTP header `(name, value)` pair.
+pub struct QpackHeader {
+	pub name: String
+	pub value: String
+}
+
+/// Number of static entries defined by RFC 9204 Appendix A.
+pub const QPACK_STATIC_TABLE_LEN: I64 = 99
+
+/// Maximum header fields allowed in a single decoded QPACK block (anti-DoS bound).
+pub const QPACK_MAX_HEADERS: I64 = 128
+
+/// Maximum single header name or value length in bytes.
+pub const QPACK_MAX_FIELD_BYTES: I64 = 16384
+
+/// Maximum QPACK dynamic table capacity in bytes (1 MiB anti-DoS cap).
+pub const QPACK_MAX_TABLE_CAPACITY: I64 = 1_048_576
+
+/// Maximum total encoded or decoded QPACK field section size in bytes (256 KiB anti-DoS cap).
+pub const QPACK_MAX_SECTION_BYTES: I64 = 262_144
+
+/// RFC 9204 Appendix A static table names (99 entries, indices `0..98`).
+const QPACK_STATIC_NAMES: Slice[String] = [
+	":authority",
+	":path",
+	"age",
+	"content-disposition",
+	"content-length",
+	"cookie",
+	"date",
+	"etag",
+	"if-modified-since",
+	"if-none-match",
+	"last-modified",
+	"link",
+	"location",
+	"referer",
+	"set-cookie",
+	":method",
+	":method",
+	":method",
+	":method",
+	":method",
+	":method",
+	":method",
+	":scheme",
+	":scheme",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	"accept",
+	"accept",
+	"accept-encoding",
+	"accept-ranges",
+	"access-control-allow-headers",
+	"access-control-allow-headers",
+	"access-control-allow-origin",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"cache-control",
+	"content-encoding",
+	"content-encoding",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"content-type",
+	"range",
+	"strict-transport-security",
+	"strict-transport-security",
+	"strict-transport-security",
+	"vary",
+	"vary",
+	"x-content-type-options",
+	"x-xss-protection",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	":status",
+	"accept-language",
+	"access-control-allow-credentials",
+	"access-control-allow-credentials",
+	"access-control-allow-headers",
+	"access-control-allow-methods",
+	"access-control-allow-methods",
+	"access-control-allow-methods",
+	"access-control-expose-headers",
+	"access-control-request-headers",
+	"access-control-request-method",
+	"access-control-request-method",
+	"alt-svc",
+	"authorization",
+	"content-security-policy",
+	"early-data",
+	"expect-ct",
+	"forwarded",
+	"if-range",
+	"origin",
+	"purpose",
+	"server",
+	"timing-allow-origin",
+	"upgrade-insecure-requests",
+	"user-agent",
+	"x-forwarded-for",
+	"x-frame-options",
+	"x-frame-options",
+]
+
+/// RFC 9204 Appendix A static table values (99 entries, indices `0..98`).
+const QPACK_STATIC_VALUES: Slice[String] = [
+	"",
+	"/",
+	"0",
+	"",
+	"0",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"",
+	"CONNECT",
+	"DELETE",
+	"GET",
+	"HEAD",
+	"OPTIONS",
+	"POST",
+	"PUT",
+	"http",
+	"https",
+	"103",
+	"200",
+	"304",
+	"404",
+	"503",
+	"*/*",
+	"application/dns-message",
+	"gzip, deflate, br",
+	"bytes",
+	"cache-control",
+	"content-type",
+	"*",
+	"max-age=0",
+	"max-age=2592000",
+	"max-age=604800",
+	"no-cache",
+	"no-store",
+	"public, max-age=31536000",
+	"br",
+	"gzip",
+	"application/dns-message",
+	"application/javascript",
+	"application/json",
+	"application/x-www-form-urlencoded",
+	"image/gif",
+	"image/jpeg",
+	"image/png",
+	"text/css",
+	"text/html; charset=utf-8",
+	"text/plain",
+	"text/plain;charset=utf-8",
+	"bytes=0-",
+	"max-age=31536000",
+	"max-age=31536000; includesubdomains",
+	"max-age=31536000; includesubdomains; preload",
+	"accept-encoding",
+	"origin",
+	"nosniff",
+	"1; mode=block",
+	"100",
+	"204",
+	"206",
+	"302",
+	"400",
+	"403",
+	"421",
+	"425",
+	"500",
+	"",
+	"FALSE",
+	"TRUE",
+	"*",
+	"get",
+	"get, post, options",
+	"options",
+	"content-length",
+	"content-type",
+	"get",
+	"post",
+	"clear",
+	"",
+	"script-src 'none'; object-src 'none'; base-uri 'none'",
+	"1",
+	"",
+	"",
+	"",
+	"",
+	"prefetch",
+	"",
+	"*",
+	"1",
+	"",
+	"",
+	"deny",
+	"sameorigin",
+]
+
+/// RFC 9204 Appendix A complete 99-entry QPACK Static Table (indices `0..98`).
+@Inline
+pub fun QpackStaticEntry(index: I64) -> ?QpackHeader {
+	if index < 0 || index >= QPACK_STATIC_TABLE_LEN {
+		return .None
+	}
+	.Some(QpackHeader{ name: QPACK_STATIC_NAMES[index]; value: QPACK_STATIC_VALUES[index] })
+}
+
+/// RFC 9204 §3.2 FIFO QPACK Dynamic Table with strict byte-size eviction (`name.Len() + value.Len() + 32`).
+pub struct QpackDynamicTable {
+	pub capacity: I64
+	pub currentBytes: I64
+	pub insertCount: I64
+	pub droppedCount: I64
+	entries: List[QpackHeader]
+}
+
+def QpackDynamicTable {
+	pub fun New(capacity: I64) -> QpackDynamicTable {
+		let cap = if capacity < 0 {
+			0
+		} else if capacity > QPACK_MAX_TABLE_CAPACITY {
+			QPACK_MAX_TABLE_CAPACITY
+		} else {
+			capacity
+		}
+		QpackDynamicTable{
+			capacity: cap
+			currentBytes: 0
+			insertCount: 0
+			droppedCount: 0
+			entries: []
+		}
+	}
+
+	/// Evicts oldest FIFO entries in a single linear pass until `currentBytes <= targetBytes`.
+	fun EvictToBudget(var self, targetBytes: I64) {
+		var evictCount: I64 = 0
+		let n = self.entries.Len()
+		for self.currentBytes > targetBytes && evictCount < n {
+			let oldest = self.entries[evictCount]
+			self.currentBytes -= QpackDynamicTable.EntrySize(oldest.name, oldest.value)
+			evictCount += 1
+		}
+		if evictCount == 0 {
+			return
+		}
+		self.droppedCount += evictCount
+		if evictCount >= n {
+			self.entries.Clear()
+			return
+		}
+		let next = List[QpackHeader].WithCapacity(n - evictCount)
+		var k = evictCount
+		for k < n {
+			next.Push(self.entries[k])
+			k += 1
+		}
+		self.entries = next
+	}
+
+	/// Updates the dynamic table capacity, rejecting negative or oversized bounds fail-closed
+	/// and evicting oldest FIFO entries to stay within `newCap`.
+	pub fun SetCapacity(var self, newCap: I64) -> Unit ! QuicError {
+		if newCap < 0 || newCap > QPACK_MAX_TABLE_CAPACITY {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK dynamic table capacity out of bounds"))
+		}
+		self.capacity = newCap
+		self.EvictToBudget(self.capacity)
+		.Ok(.())
+	}
+
+	@Inline
+	pub fun EntrySize(name: String, value: String) -> I64 {
+		name.Len() + value.Len() + 32
+	}
+
+	/// Inserts a new `(name, value)` pair, evicting oldest FIFO entries if needed.
+	/// Returns the assigned absolute index (`>= 0`) or error if entry exceeds table capacity.
+	pub fun Insert(var self, name: String, value: String) -> I64 ! QuicError {
+		if name.Len() > QPACK_MAX_FIELD_BYTES || value.Len() > QPACK_MAX_FIELD_BYTES {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK dynamic entry field exceeds max length"))
+		}
+		let sz = QpackDynamicTable.EntrySize(name, value)
+		if sz > self.capacity {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK entry exceeds dynamic table capacity"))
+		}
+		self.EvictToBudget(self.capacity - sz)
+		let absIdx = self.insertCount
+		self.entries.Push(QpackHeader{ name: name; value: value })
+		self.currentBytes += sz
+		self.insertCount += 1
+		.Ok(absIdx)
+	}
+
+	/// Looks up an entry by absolute index.
+	@Inline
+	pub fun GetAbsolute(self, absIdx: I64) -> ?QpackHeader {
+		if absIdx < self.droppedCount || absIdx >= self.insertCount {
+			return .None
+		}
+		let pos = absIdx - self.droppedCount
+		if pos < 0 || pos >= self.entries.Len() {
+			return .None
+		}
+		.Some(self.entries[pos])
+	}
+
+	/// Looks up an entry by relative index from `base` (`absIdx = base - relIdx - 1`, RFC 9204 §3.2.5).
+	@Inline
+	pub fun GetRelative(self, base: I64, relIdx: I64) -> ?QpackHeader {
+		if relIdx < 0 {
+			return .None
+		}
+		self.GetAbsolute(base - relIdx - 1)
+	}
+
+	/// Searches the active dynamic table for an exact `(name, value)` match, returning its absolute index or `-1`.
+	pub fun FindExact(self, name: String, value: String) -> I64 {
+		let nlen = name.Len()
+		let vlen = value.Len()
+		var i = self.entries.Len() - 1
+		for i >= 0 {
+			let e = self.entries[i]
+			if e.name.Len() == nlen && e.value.Len() == vlen && e.name == name && e.value == value {
+				return self.droppedCount + i
+			}
+			i -= 1
+		}
+		-1
+	}
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+}

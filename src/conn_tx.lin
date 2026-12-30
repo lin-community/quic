@@ -1,0 +1,390 @@
+//! Sans-IO QUIC Outbound Packet Scheduling (`PollTransmit`) across Initial, Handshake, and 1-RTT Spaces,
+//! strictly enforcing RFC 9000 §8.1 `<= 3x` anti-amplification and RFC 9002 CWND limits.
+
+def QuicConnection {
+	/// Emits the next encrypted UDP datagram ready to transmit at `nowMs`, strictly enforcing
+	/// RFC 9000 §8.1 `<= 3x` anti-amplification and RFC 9002 CWND limits.
+	pub fun PollTransmit(var self, nowMs: I64) -> ?OutboundDatagram ! QuicError {
+		if self.state == .Closed {
+			return .Ok(.None)
+		}
+		if self.pendingCryptoInitial.Len() > 0 || self.needAckInitial {
+			if let .Some(d) = try self.PollTransmitInitial(nowMs) {
+				return .Ok(.Some(d))
+			}
+			if !self.addressValidated && self.amplificationBlocks > 0 {
+				return .Ok(.None)
+			}
+		}
+		if self.pendingCryptoHandshake.Len() > 0 || self.needAckHandshake {
+			if let .Some(d) = try self.PollTransmitHandshake(nowMs) {
+				return .Ok(.Some(d))
+			}
+			if !self.addressValidated && self.amplificationBlocks > 0 {
+				return .Ok(.None)
+			}
+		}
+		self.PollTransmitApp(nowMs)
+	}
+
+	fun PollTransmitInitial(var self, nowMs: I64) -> ?OutboundDatagram ! QuicError {
+		let keysOpt = if self.role == .Client {
+			self.initialClientKeys
+		} else {
+			self.initialServerKeys
+		}
+		let keys = match keysOpt {
+			.Some(k) => k
+			.None => return .Ok(.None)
+		}
+		let frames: List[QuicFrame] = []
+		let payload = List[U8].WithCapacity(256)
+		let sendAck = self.needAckInitial && self.largestRecvInitial >= 0
+		if sendAck {
+			let la = self.largestRecvInitial as U64
+			let f = QuicFrame.Ack(la, 0u64, [AckRange{ smallest: 0u64; largest: la }])
+			try EncodeFrame(payload, f)
+			frames.Push(f)
+		}
+		let sendCrypto = self.pendingCryptoInitial.Len() > 0
+		var ackEliciting = false
+		if sendCrypto {
+			let cdata = CopyBytes(self.pendingCryptoInitial.AsSlice())
+			let f = QuicFrame.Crypto(0u64, cdata)
+			try EncodeFrame(payload, f)
+			frames.Push(f)
+			ackEliciting = true
+		}
+		let minLen = if self.role == .Client {
+			MIN_INITIAL_DATAGRAM_BYTES
+		} else {
+			0
+		}
+		let pn = self.nextPnInitial
+		let pkt = try BuildProtectedPacket(
+			.Initial,
+			self.remoteCid.AsSlice(),
+			self.localCid.AsSlice(),
+			self.retryToken.AsSlice(),
+			pn,
+			self.recovery.LargestAcked(.Initial),
+			false,
+			keys,
+			payload.AsSlice(),
+			minLen,
+		)
+		if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
+			self.amplificationBlocks += 1
+			return .Ok(.None)
+		}
+		if sendAck {
+			self.needAckInitial = false
+		}
+		if sendCrypto {
+			self.pendingCryptoInitial.Clear()
+			self.sentClientInitial = true
+		}
+		self.nextPnInitial += 1u64
+		if !self.addressValidated {
+			self.bytesSentBeforeValidation += pkt.Len()
+		}
+		self.recovery.OnPacketSent(SentPacketInfo{
+			space: .Initial
+			pn: pn
+			sentAtMs: nowMs
+			sentBytes: pkt.Len()
+			ackEliciting: ackEliciting
+			inFlight: ackEliciting
+			payloadFrames: frames
+		})
+		.Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
+	}
+
+	fun PollTransmitHandshake(var self, nowMs: I64) -> ?OutboundDatagram ! QuicError {
+		let keysOpt = if self.role == .Client {
+			self.hsClientKeys
+		} else {
+			self.hsServerKeys
+		}
+		let keys = match keysOpt {
+			.Some(k) => k
+			.None => return .Ok(.None)
+		}
+		let frames: List[QuicFrame] = []
+		let payload = List[U8].WithCapacity(256)
+		let sendAck = self.needAckHandshake && self.largestRecvHandshake >= 0
+		if sendAck {
+			let la = self.largestRecvHandshake as U64
+			let f = QuicFrame.Ack(la, 0u64, [AckRange{ smallest: 0u64; largest: la }])
+			try EncodeFrame(payload, f)
+			frames.Push(f)
+		}
+		let sendCrypto = self.pendingCryptoHandshake.Len() > 0
+		var ackEliciting = false
+		if sendCrypto {
+			let cdata = CopyBytes(self.pendingCryptoHandshake.AsSlice())
+			let f = QuicFrame.Crypto(0u64, cdata)
+			try EncodeFrame(payload, f)
+			frames.Push(f)
+			ackEliciting = true
+		}
+		let pn = self.nextPnHandshake
+		let pkt = try BuildProtectedPacket(
+			.Handshake,
+			self.remoteCid.AsSlice(),
+			self.localCid.AsSlice(),
+			[],
+			pn,
+			self.recovery.LargestAcked(.Handshake),
+			false,
+			keys,
+			payload.AsSlice(),
+			0,
+		)
+		if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
+			self.amplificationBlocks += 1
+			return .Ok(.None)
+		}
+		if sendAck {
+			self.needAckHandshake = false
+		}
+		if sendCrypto {
+			self.pendingCryptoHandshake.Clear()
+		}
+		self.nextPnHandshake += 1u64
+		if !self.addressValidated {
+			self.bytesSentBeforeValidation += pkt.Len()
+		}
+		self.recovery.OnPacketSent(SentPacketInfo{
+			space: .Handshake
+			pn: pn
+			sentAtMs: nowMs
+			sentBytes: pkt.Len()
+			ackEliciting: ackEliciting
+			inFlight: ackEliciting
+			payloadFrames: frames
+		})
+		.Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
+	}
+
+	fun PollTransmitApp(var self, nowMs: I64) -> ?OutboundDatagram ! QuicError {
+		let appKeysOpt = if self.role == .Client {
+			self.appClientKeys
+		} else {
+			self.appServerKeys
+		}
+		let appKeys = match appKeysOpt {
+			.Some(k) => k
+			.None => return .Ok(.None)
+		}
+
+		let ampBudget = self.RemainingAmplificationBudget()
+		let overheadEst = 1 + self.remoteCid.Len() + 4 + QUIC_AEAD_TAG_LEN
+		if !self.addressValidated && ampBudget <= overheadEst {
+			self.amplificationBlocks += 1
+			return .Ok(.None)
+		}
+		let maxPayloadBudget = if !self.addressValidated && ampBudget - overheadEst < 1100 {
+			ampBudget - overheadEst
+		} else {
+			1100
+		}
+
+		let frames: List[QuicFrame] = []
+		let payload = List[U8].WithCapacity(1200)
+		var ackEliciting = false
+		var clearNeedAck = false
+		var clearPathChal = false
+		var clearPathResp = false
+		var ctrlConsumed: I64 = 0
+		var retxConsumed: I64 = 0
+
+		if self.needAckApp && self.largestRecvApp >= 0 {
+			let ranges = BuildSelectiveAckRanges(self.recvPnsApp)
+			if ranges.Len() > 0 {
+				let f = QuicFrame.Ack(ranges[0].largest, 0u64, ranges)
+				try EncodeFrame(payload, f)
+				frames.Push(f)
+			}
+			clearNeedAck = true
+		}
+		if let .Some(chal) = self.pendingPathChallenge {
+			if payload.Len() + 9 <= maxPayloadBudget {
+				let f = QuicFrame.PathChallenge(chal)
+				try EncodeFrame(payload, f)
+				frames.Push(f)
+				clearPathChal = true
+				ackEliciting = true
+			}
+		}
+		if let .Some(resp) = self.pendingPathResponse {
+			if payload.Len() + 9 <= maxPayloadBudget {
+				let f = QuicFrame.PathResponse(resp)
+				try EncodeFrame(payload, f)
+				frames.Push(f)
+				clearPathResp = true
+				ackEliciting = true
+			}
+		}
+
+		let ctrlBudget = if maxPayloadBudget < 1000 {
+			maxPayloadBudget
+		} else {
+			1000
+		}
+		if self.pendingControlFrames.Len() > 0 {
+			var ci: I64 = 0
+			for ci < self.pendingControlFrames.Len() && payload.Len() < ctrlBudget {
+				let cf = self.pendingControlFrames[ci]
+				try EncodeFrame(payload, cf)
+				frames.Push(cf)
+				ackEliciting = true
+				ctrlConsumed += 1
+				ci += 1
+			}
+		}
+
+		let retxBudget = if maxPayloadBudget < 1050 {
+			maxPayloadBudget
+		} else {
+			1050
+		}
+		if self.pendingRetransmitApp.Len() > 0 && self.recovery.cc.AvailableWindow() > 0 {
+			var ri: I64 = 0
+			for ri < self.pendingRetransmitApp.Len() && payload.Len() < retxBudget {
+				let rf = self.pendingRetransmitApp[ri]
+				try EncodeFrame(payload, rf)
+				frames.Push(rf)
+				ackEliciting = true
+				retxConsumed += 1
+				ri += 1
+			}
+		}
+
+		let stagedStreamIdx: List[I64] = []
+		let stagedStreamTake: List[I64] = []
+		let stagedStreamFin: List[Bool] = []
+		if self.state == .Established && self.recovery.cc.AvailableWindow() > 0 {
+			var si: I64 = 0
+			for si < self.streams.Len() && payload.Len() < retxBudget {
+				let st = self.streams[si]
+				if st.pendingWrite.Len() > 0 || (st.pendingWriteFin && !st.sendFin) {
+					let room = maxPayloadBudget - payload.Len()
+					if room <= 0 {
+						break
+					}
+					let take = if st.pendingWrite.Len() <= room {
+						st.pendingWrite.Len()
+					} else {
+						room
+					}
+					let chunk = List[U8].WithCapacity(take)
+					if take > 0 {
+						chunk.AppendSlice(st.pendingWrite.AsSlice()[0..take])
+					}
+					let isFin = st.pendingWriteFin && take == st.pendingWrite.Len()
+					let sf = QuicFrame.Stream(st.id, st.sendOffset, isFin, chunk)
+					try EncodeFrame(payload, sf)
+					frames.Push(sf)
+					stagedStreamIdx.Push(si)
+					stagedStreamTake.Push(take)
+					stagedStreamFin.Push(isFin)
+					ackEliciting = true
+				}
+				si += 1
+			}
+		}
+
+		if frames.Len() == 0 {
+			return .Ok(.None)
+		}
+
+		let pn = self.nextPnApp
+		let pkt = try BuildProtectedPacket(
+			.OneRtt,
+			self.remoteCid.AsSlice(),
+			[],
+			[],
+			pn,
+			self.recovery.LargestAcked(.ApplicationData),
+			self.keyPhase,
+			appKeys,
+			payload.AsSlice(),
+			0,
+		)
+		if !self.addressValidated && pkt.Len() > self.RemainingAmplificationBudget() {
+			self.amplificationBlocks += 1
+			return .Ok(.None)
+		}
+
+		// Commit staged mutations now that packet fits within anti-amplification budget.
+		if clearNeedAck {
+			self.needAckApp = false
+		}
+		if clearPathChal {
+			self.pendingPathChallenge = .None
+		}
+		if clearPathResp {
+			self.pendingPathResponse = .None
+		}
+		if ctrlConsumed > 0 {
+			let nextCtrl: List[QuicFrame] = []
+			var ci = ctrlConsumed
+			for ci < self.pendingControlFrames.Len() {
+				nextCtrl.Push(self.pendingControlFrames[ci])
+				ci += 1
+			}
+			self.pendingControlFrames = nextCtrl
+		}
+		if retxConsumed > 0 {
+			let nextRetx: List[QuicFrame] = []
+			var ri = retxConsumed
+			for ri < self.pendingRetransmitApp.Len() {
+				nextRetx.Push(self.pendingRetransmitApp[ri])
+				ri += 1
+			}
+			self.pendingRetransmitApp = nextRetx
+		}
+		var sj: I64 = 0
+		for sj < stagedStreamIdx.Len() {
+			let idx = stagedStreamIdx[sj]
+			let take = stagedStreamTake[sj]
+			let isFin = stagedStreamFin[sj]
+			var st = self.streams[idx]
+			st.sendOffset += take as U64
+			self.connSendData += take as U64
+			if take == st.pendingWrite.Len() {
+				st.pendingWrite.Clear()
+			} else {
+				let rem = List[U8].WithCapacity(st.pendingWrite.Len() - take)
+				rem.AppendSlice(st.pendingWrite.AsSlice()[take..st.pendingWrite.Len()])
+				st.pendingWrite = rem
+			}
+			if isFin {
+				st.sendFin = true
+				st.pendingWriteFin = false
+			}
+			self.streams[idx] = st
+			sj += 1
+		}
+
+		self.nextPnApp += 1u64
+		if !self.addressValidated {
+			self.bytesSentBeforeValidation += pkt.Len()
+		}
+		self.recovery.OnPacketSent(SentPacketInfo{
+			space: .ApplicationData
+			pn: pn
+			sentAtMs: nowMs
+			sentBytes: pkt.Len()
+			ackEliciting: ackEliciting
+			inFlight: ackEliciting
+			payloadFrames: frames
+		})
+		if self.state == .Closing {
+			self.state = .Closed
+			self.ZeroizeSecrets()
+		}
+		.Ok(.Some(OutboundDatagram{ peerAddr: self.peerAddr; bytes: pkt }))
+	}
+}

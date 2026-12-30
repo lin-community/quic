@@ -1,0 +1,122 @@
+//! DIP UDP Transport Traits (`QuicUdpTransport`, `QuicBatchUdpTransport`)
+//! and deterministic in-memory `MemoryLossyTransport` simulator for Sans-IO testing.
+
+/// Outbound UDP datagram emitted by Sans-IO `QuicConnection.PollTransmit`.
+pub struct OutboundDatagram {
+	pub peerAddr: String
+	pub bytes: List[U8]
+}
+
+/// DIP transport contract decoupling Sans-IO `QuicConnection` from OS sockets (`std.net.UdpSocket`,
+/// in-memory lossy network simulators, or bare-metal NIC stacks).
+pub trait QuicUdpTransport {
+	fun SendTo(var self, data: Slice[U8], peerAddr: String) -> I64 ! QuicError
+	fun RecvFrom(var self, buf: List[U8], maxBytes: I64) -> ?struct(I64, String) ! QuicError
+}
+
+/// Batch UDP transport contract extending Sans-IO QUIC I/O for `sendmmsg`/`recvmmsg`-backed
+/// datagram bursts without introducing OS socket dependencies into Sans-IO core modules.
+pub trait QuicBatchUdpTransport {
+	fun SendToBatch(var self, datagrams: Slice[OutboundDatagram]) -> I64 ! QuicError
+	fun RecvFromBatch(var self, bufs: Slice[List[U8]], maxPerPacket: I64, senders: List[String]) -> I64 ! QuicError
+}
+
+/// Deterministic in-memory `QuicUdpTransport` simulator supporting packet loss (permille),
+/// packet reordering, and NAT rebinding for zero-flakiness Sans-IO tests.
+pub struct MemoryLossyTransport {
+	pub localAddr: String
+	pub lossPermille: I64
+	pub reorderEvery: I64
+	pub droppedCount: I64
+	pub sentCount: I64
+	rng: U64
+	inbox: List[OutboundDatagram]
+	outbox: List[OutboundDatagram]
+	delayed: ?OutboundDatagram
+}
+
+def MemoryLossyTransport {
+	pub fun New(localAddr: String, lossPermille: I64, reorderEvery: I64, seed: U64) -> MemoryLossyTransport {
+		MemoryLossyTransport{
+			localAddr: localAddr
+			lossPermille: lossPermille
+			reorderEvery: reorderEvery
+			droppedCount: 0
+			sentCount: 0
+			rng: if seed == 0u64 { 0x13579BDFu64 } else { seed }
+			inbox: []
+			outbox: []
+			delayed: .None
+		}
+	}
+
+	/// Simulates a NAT rebinding by changing this endpoint's apparent source address.
+	pub fun RebindLocalAddr(var self, newLocalAddr: String) {
+		self.localAddr = newLocalAddr
+	}
+
+	/// Delivers a datagram into this endpoint's receive queue.
+	pub fun Deliver(var self, fromAddr: String, data: Slice[U8]) {
+		self.inbox.Push(OutboundDatagram{ peerAddr: fromAddr; bytes: CopyBytes(data) })
+	}
+
+	/// Drains outbound datagrams (subject to simulated loss/reordering) into `peer.inbox`.
+	pub fun FlushToPeer(var self, var peer: MemoryLossyTransport) {
+		var i: I64 = 0
+		for i < self.outbox.Len() {
+			let d = self.outbox[i]
+			self.rng = self.rng * 6364136223846793005u64 + 1442695040888963407u64
+			let roll = ((self.rng >> 33u64) % 1000u64) as I64
+			if self.lossPermille > 0 && roll < self.lossPermille {
+				self.droppedCount += 1
+				i += 1
+				continue
+			}
+			if self.reorderEvery > 0 && (i + 1) % self.reorderEvery == 0 && self.delayed.IsNone() {
+				self.delayed = .Some(d)
+				i += 1
+				continue
+			}
+			peer.Deliver(self.localAddr, d.bytes.AsSlice())
+			if let .Some(prev) = self.delayed {
+				peer.Deliver(self.localAddr, prev.bytes.AsSlice())
+				self.delayed = .None
+			}
+			i += 1
+		}
+		self.outbox.Clear()
+		if let .Some(prev) = self.delayed {
+			peer.Deliver(self.localAddr, prev.bytes.AsSlice())
+			self.delayed = .None
+		}
+	}
+}
+
+def MemoryLossyTransport: QuicUdpTransport {
+	pub fun SendTo(var self, data: Slice[U8], peerAddr: String) -> I64 ! QuicError {
+		self.sentCount += 1
+		self.outbox.Push(OutboundDatagram{ peerAddr: peerAddr; bytes: CopyBytes(data) })
+		.Ok(data.Len())
+	}
+
+	pub fun RecvFrom(var self, buf: List[U8], maxBytes: I64) -> ?struct(I64, String) ! QuicError {
+		if self.inbox.Len() == 0 {
+			return .Ok(.None)
+		}
+		let d = self.inbox[0]
+		let next = List[OutboundDatagram].WithCapacity(self.inbox.Len() - 1)
+		var i: I64 = 1
+		for i < self.inbox.Len() {
+			next.Push(self.inbox[i])
+			i += 1
+		}
+		self.inbox = next
+		let take = if d.bytes.Len() <= maxBytes {
+			d.bytes.Len()
+		} else {
+			maxBytes
+		}
+		buf.AppendSlice(d.bytes.AsSlice()[0..take])
+		.Ok(.Some(.(take, d.peerAddr)))
+	}
+}

@@ -1,0 +1,216 @@
+//! RFC 9000 §19 QUIC v1 Frame Types and Encoders.
+
+/// Maximum frame list decoded from a single packet (DoS bound).
+pub const MAX_FRAMES_PER_PACKET: I64 = 512
+
+/// Maximum ACK ranges decoded per ACK frame (DoS bound).
+pub const MAX_ACK_RANGES: I64 = 64
+
+/// Inclusive packet-number range inside an ACK frame.
+pub struct AckRange {
+	pub smallest: U64
+	pub largest: U64
+}
+
+/// QUIC v1 Frame variants (RFC 9000 §19).
+pub enum QuicFrame {
+	Padding(I64)
+	Ping
+	Ack(U64, U64, List[AckRange])
+	ResetStream(U64, U64, U64)
+	StopSending(U64, U64)
+	Crypto(U64, List[U8])
+	NewToken(List[U8])
+	Stream(U64, U64, Bool, List[U8])
+	MaxData(U64)
+	MaxStreamData(U64, U64)
+	MaxStreams(Bool, U64)
+	DataBlocked(U64)
+	StreamDataBlocked(U64, U64)
+	NewConnectionId(U64, U64, List[U8], Array[U8, 16])
+	RetireConnectionId(U64)
+	PathChallenge(Array[U8, 8])
+	PathResponse(Array[U8, 8])
+	ConnectionClose(Bool, U64, U64, String)
+	HandshakeDone
+}
+
+/// Zero-copy span descriptor for a decoded QUIC v1 frame inside a decrypted packet payload.
+///
+/// For `STREAM` (`0x08..0x0F`), `CRYPTO` (`0x06`), `NEW_TOKEN` (`0x07`), `NEW_CONNECTION_ID` (`0x18`),
+/// `PATH_CHALLENGE` (`0x1A`), `PATH_RESPONSE` (`0x1B`), and `CONNECTION_CLOSE` (`0x1C`/`0x1D`),
+/// `payload[dataStart..dataStart + dataLen]` points directly to the frame's raw payload slice.
+pub struct QuicFrameSpan {
+	pub frameType: U64
+	pub streamId: U64
+	pub offset: U64
+	pub fin: Bool
+	pub dataStart: I64
+	pub dataLen: I64
+	pub ackLargest: U64
+	pub ackDelay: U64
+	pub ackRangeCount: I64
+}
+
+/// Encodes a single `QuicFrame` into `dst`.
+pub fun EncodeFrame(dst: List[U8], frame: QuicFrame) -> Unit ! QuicError {
+	match frame {
+		.Padding(count) => {
+			var i: I64 = 0
+			for i < count {
+				dst.Push(0x00u8)
+				i += 1
+			}
+		}
+		.Ping => dst.Push(0x01u8)
+		.Ack(largestAcked, ackDelay, ranges) => {
+			if ranges.Len() == 0 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ACK requires at least 1 range"))
+			}
+			dst.Push(0x02u8)
+			try AppendVarint(dst, largestAcked)
+			try AppendVarint(dst, ackDelay)
+			try AppendVarint(dst, (ranges.Len() - 1) as U64)
+			let first = ranges[0]
+			if first.largest != largestAcked || first.smallest > first.largest {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid first ACK range"))
+			}
+			try AppendVarint(dst, first.largest - first.smallest)
+			var prevSmallest = first.smallest
+			var i: I64 = 1
+			for i < ranges.Len() {
+				let r = ranges[i]
+				if r.largest > MAX_VARINT || r.smallest > r.largest || prevSmallest < 2u64 ||
+						r.largest > prevSmallest - 2u64 {
+					return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "unsorted or overlapping ACK ranges"))
+				}
+				let gap = prevSmallest - r.largest - 2u64
+				try AppendVarint(dst, gap)
+				try AppendVarint(dst, r.largest - r.smallest)
+				prevSmallest = r.smallest
+				i += 1
+			}
+		}
+		.ResetStream(streamId, appErr, finalSize) => {
+			dst.Push(0x04u8)
+			try AppendVarint(dst, streamId)
+			try AppendVarint(dst, appErr)
+			try AppendVarint(dst, finalSize)
+		}
+		.StopSending(streamId, appErr) => {
+			dst.Push(0x05u8)
+			try AppendVarint(dst, streamId)
+			try AppendVarint(dst, appErr)
+		}
+		.Crypto(offset, data) => {
+			if offset > MAX_VARINT || data.Len() as U64 > MAX_VARINT - offset {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "CRYPTO offset + length exceeds 2^62 - 1"))
+			}
+			dst.Push(0x06u8)
+			try AppendVarint(dst, offset)
+			try AppendVarint(dst, data.Len() as U64)
+			dst.AppendSlice(data.AsSlice())
+		}
+		.NewToken(tok) => {
+			if tok.Len() == 0 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "empty NEW_TOKEN"))
+			}
+			dst.Push(0x07u8)
+			try AppendVarint(dst, tok.Len() as U64)
+			dst.AppendSlice(tok.AsSlice())
+		}
+		.Stream(streamId, offset, fin, data) => {
+			try EncodeStreamFrameSlice(dst, streamId, offset, fin, data.AsSlice())
+		}
+		.MaxData(maxData) => {
+			dst.Push(0x10u8)
+			try AppendVarint(dst, maxData)
+		}
+		.MaxStreamData(streamId, maxData) => {
+			dst.Push(0x11u8)
+			try AppendVarint(dst, streamId)
+			try AppendVarint(dst, maxData)
+		}
+		.MaxStreams(bidi, maxStreams) => {
+			dst.Push(if bidi { 0x12u8 } else { 0x13u8 })
+			try AppendVarint(dst, maxStreams)
+		}
+		.DataBlocked(maxData) => {
+			dst.Push(0x14u8)
+			try AppendVarint(dst, maxData)
+		}
+		.StreamDataBlocked(streamId, maxData) => {
+			dst.Push(0x15u8)
+			try AppendVarint(dst, streamId)
+			try AppendVarint(dst, maxData)
+		}
+		.NewConnectionId(seqNum, retirePriorTo, cid, resetToken) => {
+			if cid.Len() < 1 || cid.Len() > MAX_CID_LEN || retirePriorTo > seqNum {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid NEW_CONNECTION_ID"))
+			}
+			dst.Push(0x18u8)
+			try AppendVarint(dst, seqNum)
+			try AppendVarint(dst, retirePriorTo)
+			dst.Push(cid.Len() as U8)
+			dst.AppendSlice(cid.AsSlice())
+			dst.AppendSlice(resetToken.AsSlice())
+		}
+		.RetireConnectionId(seqNum) => {
+			dst.Push(0x19u8)
+			try AppendVarint(dst, seqNum)
+		}
+		.PathChallenge(data) => {
+			dst.Push(0x1Au8)
+			dst.AppendSlice(data.AsSlice())
+		}
+		.PathResponse(data) => {
+			dst.Push(0x1Bu8)
+			dst.AppendSlice(data.AsSlice())
+		}
+		.ConnectionClose(isApp, errCode, frameType, reason) => {
+			dst.Push(if isApp { 0x1Du8 } else { 0x1Cu8 })
+			try AppendVarint(dst, errCode)
+			if !isApp {
+				try AppendVarint(dst, frameType)
+			}
+			let rb = reason.Bytes()
+			try AppendVarint(dst, rb.Len() as U64)
+			dst.AppendSlice(rb)
+		}
+		.HandshakeDone => dst.Push(0x1Eu8)
+	}
+	.Ok(.())
+}
+
+/// Encodes a QUIC `STREAM` frame (with LEN bit set) directly from a byte `Slice[U8]` into `dst`,
+/// avoiding intermediate `List[U8]` allocations on the hot path.
+@Inline
+pub fun EncodeStreamFrameSlice(
+	dst: List[U8],
+	streamId: U64,
+	offset: U64,
+	fin: Bool,
+	data: Slice[U8],
+) -> Unit ! QuicError {
+	if offset > MAX_VARINT || data.Len() as U64 > MAX_VARINT - offset {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "STREAM offset + length exceeds 2^62 - 1"))
+	}
+	var ftype: U8 = 0x08u8 | 0x02u8
+	if offset > 0u64 {
+		ftype = ftype | 0x04u8
+	}
+	if fin {
+		ftype = ftype | 0x01u8
+	}
+	dst.Reserve(1 + 24 + data.Len())
+	dst.Push(ftype)
+	try AppendVarint(dst, streamId)
+	if offset > 0u64 {
+		try AppendVarint(dst, offset)
+	}
+	try AppendVarint(dst, data.Len() as U64)
+	if data.Len() > 0 {
+		dst.AppendSlice(data)
+	}
+	.Ok(.())
+}

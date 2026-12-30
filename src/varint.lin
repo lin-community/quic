@@ -24,6 +24,7 @@ pub fun VarintEncodedLen(v: U64) -> I64 {
 }
 
 /// Appends `v` encoded as an RFC 9000 §16 big-endian variable-length integer into `dst`.
+@Inline
 pub fun AppendVarint(dst: List[U8], v: U64) -> Unit ! QuicError {
 	if v <= 63u64 {
 		dst.Push(v as U8)

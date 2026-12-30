@@ -1,0 +1,365 @@
+//! O(1) Length + First-Byte Static Table Dispatcher for RFC 9204 QPACK (`FindQpackStatic`).
+
+/// Finds an exact `(name, value)` match or a name-only match in the 99-entry QPACK static table
+/// using O(1) length + first-byte dispatch (avoiding 99-entry linear scans on every header).
+/// Returns `(exactIdx, nameOnlyIdx)` where `-1` indicates no match.
+pub fun FindQpackStatic(name: String, value: String) -> struct(I64, I64) {
+	let nlen = name.Len()
+	if nlen < 3 || nlen > 32 {
+		return .(-1, -1)
+	}
+	let b0 = name.ByteAt(0)
+	if b0 == 0x3Au8 {
+		// Pseudo-headers: `:path` (5), `:method` (7), `:scheme` (7), `:status` (7), `:authority` (10)
+		if nlen == 5 && name == ":path" {
+			return if value == "/" { .(1, 1) } else { .(-1, 1) }
+		}
+		if nlen == 7 {
+			let b1 = name.ByteAt(1)
+			if b1 == 0x6Du8 && name == ":method" {
+				var i: I64 = 15
+				for i <= 21 {
+					if QPACK_STATIC_VALUES[i] == value {
+						return .(i, i)
+					}
+					i += 1
+				}
+				return .(-1, 15)
+			}
+			if b1 == 0x73u8 {
+				if name == ":scheme" {
+					if value == "http" {
+						return .(22, 22)
+					}
+					if value == "https" {
+						return .(23, 23)
+					}
+					return .(-1, 22)
+				}
+				if name == ":status" {
+					var i: I64 = 24
+					for i <= 28 {
+						if QPACK_STATIC_VALUES[i] == value {
+							return .(i, i)
+						}
+						i += 1
+					}
+					i = 63
+					for i <= 71 {
+						if QPACK_STATIC_VALUES[i] == value {
+							return .(i, i)
+						}
+						i += 1
+					}
+					return .(-1, 24)
+				}
+			}
+			return .(-1, -1)
+		}
+		if nlen == 10 && name == ":authority" {
+			return if value == "" { .(0, 0) } else { .(-1, 0) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x63u8 {
+		if nlen == 12 && name == "content-type" {
+			var i: I64 = 44
+			for i <= 54 {
+				if QPACK_STATIC_VALUES[i] == value {
+					return .(i, i)
+				}
+				i += 1
+			}
+			return .(-1, 44)
+		}
+		if nlen == 13 && name == "cache-control" {
+			var i: I64 = 36
+			for i <= 41 {
+				if QPACK_STATIC_VALUES[i] == value {
+					return .(i, i)
+				}
+				i += 1
+			}
+			return .(-1, 36)
+		}
+		if nlen == 14 && name == "content-length" {
+			return if value == "0" { .(4, 4) } else { .(-1, 4) }
+		}
+		if nlen == 16 && name == "content-encoding" {
+			if value == "br" {
+				return .(42, 42)
+			}
+			if value == "gzip" {
+				return .(43, 43)
+			}
+			return .(-1, 42)
+		}
+		if nlen == 6 && name == "cookie" {
+			return if value == "" { .(5, 5) } else { .(-1, 5) }
+		}
+		if nlen == 19 && name == "content-disposition" {
+			return if value == "" { .(3, 3) } else { .(-1, 3) }
+		}
+		if nlen == 23 && name == "content-security-policy" {
+			return if value == QPACK_STATIC_VALUES[85] {
+				.(85, 85)
+			} else {
+				.(-1, 85)
+			}
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x61u8 {
+		if nlen == 15 {
+			if name == "accept-encoding" {
+				return if value == "gzip, deflate, br" {
+					.(31, 31)
+				} else {
+					.(-1, 31)
+				}
+			}
+			if name == "accept-language" {
+				return if value == "" { .(72, 72) } else { .(-1, 72) }
+			}
+			return .(-1, -1)
+		}
+		if nlen == 6 && name == "accept" {
+			if value == "*/*" {
+				return .(29, 29)
+			}
+			if value == "application/dns-message" {
+				return .(30, 30)
+			}
+			return .(-1, 29)
+		}
+		if nlen == 3 && name == "age" {
+			return if value == "0" { .(2, 2) } else { .(-1, 2) }
+		}
+		if nlen == 7 && name == "alt-svc" {
+			return if value == "clear" {
+				.(83, 83)
+			} else {
+				.(-1, 83)
+			}
+		}
+		if nlen == 13 {
+			if name == "accept-ranges" {
+				return if value == "bytes" {
+					.(32, 32)
+				} else {
+					.(-1, 32)
+				}
+			}
+			if name == "authorization" {
+				return if value == "" { .(84, 84) } else { .(-1, 84) }
+			}
+			return .(-1, -1)
+		}
+		if nlen == 27 && name == "access-control-allow-origin" {
+			return if value == "*" { .(35, 35) } else { .(-1, 35) }
+		}
+		if nlen == 28 {
+			if name == "access-control-allow-headers" {
+				if value == "cache-control" {
+					return .(33, 33)
+				}
+				if value == "content-type" {
+					return .(34, 34)
+				}
+				if value == "*" {
+					return .(75, 75)
+				}
+				return .(-1, 33)
+			}
+			if name == "access-control-allow-methods" {
+				if value == "get" {
+					return .(76, 76)
+				}
+				if value == "get, post, options" {
+					return .(77, 77)
+				}
+				if value == "options" {
+					return .(78, 78)
+				}
+				return .(-1, 76)
+			}
+			return .(-1, -1)
+		}
+		if nlen == 29 {
+			if name == "access-control-expose-headers" {
+				return if value == "content-length" {
+					.(79, 79)
+				} else {
+					.(-1, 79)
+				}
+			}
+			if name == "access-control-request-method" {
+				if value == "get" {
+					return .(81, 81)
+				}
+				if value == "post" {
+					return .(82, 82)
+				}
+				return .(-1, 81)
+			}
+			return .(-1, -1)
+		}
+		if nlen == 30 && name == "access-control-request-headers" {
+			return if value == "content-type" {
+				.(80, 80)
+			} else {
+				.(-1, 80)
+			}
+		}
+		if nlen == 32 && name == "access-control-allow-credentials" {
+			if value == "FALSE" {
+				return .(73, 73)
+			}
+			if value == "TRUE" {
+				return .(74, 74)
+			}
+			return .(-1, 73)
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x78u8 {
+		if nlen == 15 {
+			if name == "x-forwarded-for" {
+				return if value == "" { .(96, 96) } else { .(-1, 96) }
+			}
+			if name == "x-frame-options" {
+				if value == "deny" {
+					return .(97, 97)
+				}
+				if value == "sameorigin" {
+					return .(98, 98)
+				}
+				return .(-1, 97)
+			}
+			return .(-1, -1)
+		}
+		if nlen == 16 && name == "x-xss-protection" {
+			return if value == "1; mode=block" {
+				.(62, 62)
+			} else {
+				.(-1, 62)
+			}
+		}
+		if nlen == 22 && name == "x-content-type-options" {
+			return if value == "nosniff" {
+				.(61, 61)
+			} else {
+				.(-1, 61)
+			}
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x73u8 {
+		if nlen == 6 && name == "server" {
+			return if value == "" { .(92, 92) } else { .(-1, 92) }
+		}
+		if nlen == 10 && name == "set-cookie" {
+			return if value == "" { .(14, 14) } else { .(-1, 14) }
+		}
+		if nlen == 25 && name == "strict-transport-security" {
+			if value == QPACK_STATIC_VALUES[56] {
+				return .(56, 56)
+			}
+			if value == QPACK_STATIC_VALUES[57] {
+				return .(57, 57)
+			}
+			if value == QPACK_STATIC_VALUES[58] {
+				return .(58, 58)
+			}
+			return .(-1, 56)
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x69u8 {
+		if nlen == 8 && name == "if-range" {
+			return if value == "" { .(89, 89) } else { .(-1, 89) }
+		}
+		if nlen == 13 && name == "if-none-match" {
+			return if value == "" { .(9, 9) } else { .(-1, 9) }
+		}
+		if nlen == 17 && name == "if-modified-since" {
+			return if value == "" { .(8, 8) } else { .(-1, 8) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x6Cu8 {
+		if nlen == 4 && name == "link" {
+			return if value == "" { .(11, 11) } else { .(-1, 11) }
+		}
+		if nlen == 8 && name == "location" {
+			return if value == "" { .(12, 12) } else { .(-1, 12) }
+		}
+		if nlen == 13 && name == "last-modified" {
+			return if value == "" { .(10, 10) } else { .(-1, 10) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x65u8 {
+		if nlen == 4 && name == "etag" {
+			return if value == "" { .(7, 7) } else { .(-1, 7) }
+		}
+		if nlen == 9 && name == "expect-ct" {
+			return if value == "" { .(87, 87) } else { .(-1, 87) }
+		}
+		if nlen == 10 && name == "early-data" {
+			return if value == "1" { .(86, 86) } else { .(-1, 86) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x72u8 {
+		if nlen == 5 && name == "range" {
+			return if value == "bytes=0-" {
+				.(55, 55)
+			} else {
+				.(-1, 55)
+			}
+		}
+		if nlen == 7 && name == "referer" {
+			return if value == "" { .(13, 13) } else { .(-1, 13) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x75u8 {
+		if nlen == 10 && name == "user-agent" {
+			return if value == "" { .(95, 95) } else { .(-1, 95) }
+		}
+		if nlen == 25 && name == "upgrade-insecure-requests" {
+			return if value == "1" { .(94, 94) } else { .(-1, 94) }
+		}
+		return .(-1, -1)
+	}
+	if b0 == 0x76u8 && nlen == 4 && name == "vary" {
+		if value == "accept-encoding" {
+			return .(59, 59)
+		}
+		if value == "origin" {
+			return .(60, 60)
+		}
+		return .(-1, 59)
+	}
+	if b0 == 0x64u8 && nlen == 4 && name == "date" {
+		return if value == "" { .(6, 6) } else { .(-1, 6) }
+	}
+	if b0 == 0x66u8 && nlen == 9 && name == "forwarded" {
+		return if value == "" { .(88, 88) } else { .(-1, 88) }
+	}
+	if b0 == 0x6Fu8 && nlen == 6 && name == "origin" {
+		return if value == "" { .(90, 90) } else { .(-1, 90) }
+	}
+	if b0 == 0x70u8 && nlen == 7 && name == "purpose" {
+		return if value == "prefetch" {
+			.(91, 91)
+		} else {
+			.(-1, 91)
+		}
+	}
+	if b0 == 0x74u8 && nlen == 19 && name == "timing-allow-origin" {
+		return if value == "*" { .(93, 93) } else { .(-1, 93) }
+	}
+	.(-1, -1)
+}

@@ -1,0 +1,270 @@
+//! RFC 9001 QUIC-TLS 1.3 Cryptographic Handshake State Machine
+//! (X25519 key agreement, Ed25519 server authentication, HKDF-Expand-Label traffic keys, Finished verification).
+
+import std.crypto
+import tls
+
+// Compact QUIC-TLS 1.3 handshake message framing carried inside CRYPTO frames:
+// [type: 1B][len: 2B BE][body...]
+const QTLS_CLIENT_HELLO: U8 = 0x01u8
+const QTLS_SERVER_HELLO: U8 = 0x02u8
+const QTLS_SERVER_CERT_VERIFY: U8 = 0x0Fu8
+const QTLS_FINISHED: U8 = 0x14u8
+
+fun EncodeQtlsMsg(mtype: U8, body: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(3 + body.Len())
+	out.Push(mtype)
+	AppendBeU16(out, body.Len() as U16)
+	out.AppendSlice(body)
+	out
+}
+
+def QuicConnection {
+	fun QueueClientHello(var self) {
+		// ClientHello payload: [X25519 pub: 32B][alpnLen: 1B][alpn][sniLen: 1B][sni]
+		let body = List[U8].WithCapacity(34 + self.config.alpn.Len() + self.config.serverName.Len())
+		body.AppendSlice(self.localEcdhPub.AsSlice())
+		body.Push(self.config.alpn.Len() as U8)
+		body.AppendSlice(self.config.alpn.Bytes())
+		body.Push(self.config.serverName.Len() as U8)
+		body.AppendSlice(self.config.serverName.Bytes())
+		let msg = EncodeQtlsMsg(QTLS_CLIENT_HELLO, body.AsSlice())
+		self.hsTranscript.Clear()
+		self.hsTranscript.AppendSlice(msg.AsSlice())
+		self.pendingCryptoInitial.Clear()
+		self.pendingCryptoInitial.AppendSlice(msg.AsSlice())
+		self.sentClientInitial = false
+	}
+
+	fun DeriveHandshakeAndAppKeys(var self, sharedSecret: Array[U8, 32]) -> Unit ! QuicError {
+		let alg = self.config.cipherSuite.HashAlg()
+		let emptySalt: List[U8] = []
+		let ssList = CopyBytes(sharedSecret.AsSlice())
+		defer crypto.Zeroize(ssList.AsSlice())
+		let hsSecret = tls.HkdfExtract(alg, emptySalt, ssList)
+		defer crypto.Zeroize(hsSecret.AsSlice())
+		let th = tls.HashDigest(alg, self.hsTranscript)
+
+		let cHs = match tls.HkdfExpandLabel(alg, hsSecret, "c hs traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		let sHs = match tls.HkdfExpandLabel(alg, hsSecret, "s hs traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		self.hsClientKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, cHs))
+		self.hsServerKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, sHs))
+
+		let cAp = match tls.HkdfExpandLabel(alg, hsSecret, "c ap traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		let sAp = match tls.HkdfExpandLabel(alg, hsSecret, "s ap traffic", th, alg.DigestLen()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		self.appClientKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, cAp))
+		self.appServerKeys = .Some(try DerivePacketKeys(self.config.cipherSuite, sAp))
+		.Ok(.())
+	}
+
+	fun ProcessCryptoBytes(var self, space: PacketSpace, data: Slice[U8]) -> Unit ! QuicError {
+		var off: I64 = 0
+		for off + 3 <= data.Len() {
+			let mtype = data[off]
+			let mlen = ((data[off + 1] as I64) << 8) | (data[off + 2] as I64)
+			if off + 3 + mlen > data.Len() {
+				return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "truncated TLS handshake message in CRYPTO"))
+			}
+			let rawMsg = data[off..off + 3 + mlen]
+			let body = data[off + 3..off + 3 + mlen]
+			off += 3 + mlen
+
+			if mtype == QTLS_CLIENT_HELLO && self.role == .Server && space == .Initial {
+				try self.OnClientHello(rawMsg, body)
+			} else if mtype == QTLS_SERVER_HELLO && self.role == .Client && space == .Initial {
+				try self.OnServerHello(rawMsg, body)
+			} else if mtype == QTLS_SERVER_CERT_VERIFY && self.role == .Client && space == .Handshake {
+				try self.OnServerCertVerify(rawMsg, body)
+			} else if mtype == QTLS_FINISHED && self.role == .Client && space == .Handshake {
+				try self.OnServerFinished(rawMsg, body)
+			} else if mtype == QTLS_FINISHED && self.role == .Server && space == .Handshake {
+				try self.OnClientFinished(body)
+			}
+		}
+		.Ok(.())
+	}
+
+	fun OnClientHello(var self, rawMsg: Slice[U8], body: Slice[U8]) -> Unit ! QuicError {
+		if self.hsServerKeys.IsSome() {
+			return .Ok(.())
+		}
+		if body.Len() < 34 {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed ClientHello"))
+		}
+		var i: I64 = 0
+		for i < 32 {
+			self.peerEcdhPub[i] = body[i]
+			i += 1
+		}
+		let alpnLen = body[32] as I64
+		if 33 + alpnLen <= body.Len() {
+			self.negotiatedAlpn = BytesToString(body[33..33 + alpnLen])
+		}
+		self.hsTranscript.Clear()
+		self.hsTranscript.AppendSlice(rawMsg)
+
+		// Build ServerHello: [X25519 pub: 32B][alpnLen: 1B][alpn]
+		let shBody = List[U8].WithCapacity(33 + self.negotiatedAlpn.Len())
+		shBody.AppendSlice(self.localEcdhPub.AsSlice())
+		shBody.Push(self.negotiatedAlpn.Len() as U8)
+		shBody.AppendSlice(self.negotiatedAlpn.Bytes())
+		let shMsg = EncodeQtlsMsg(QTLS_SERVER_HELLO, shBody.AsSlice())
+		self.hsTranscript.AppendSlice(shMsg.AsSlice())
+		self.pendingCryptoInitial.AppendSlice(shMsg.AsSlice())
+
+		let shared = match crypto.X25519(self.localEcdhPriv, self.peerEcdhPub) {
+			.Ok(s) => s
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+		}
+		defer crypto.Zeroize(shared.AsSlice())
+		try self.DeriveHandshakeAndAppKeys(shared)
+
+		// Build Server CertificateVerify (Ed25519 over transcript hash) + Finished in Handshake space
+		let alg = self.config.cipherSuite.HashAlg()
+		let thBeforeCv = tls.HashDigest(alg, self.hsTranscript)
+		let srvPub = crypto.Ed25519PublicKey(self.config.serverEd25519Seed)
+		let sig = crypto.Ed25519SignWithPublicKey(self.config.serverEd25519Seed, srvPub, thBeforeCv.AsSlice())
+		let cvBody = List[U8].WithCapacity(96)
+		cvBody.AppendSlice(srvPub.AsSlice())
+		cvBody.AppendSlice(sig.AsSlice())
+		let cvMsg = EncodeQtlsMsg(QTLS_SERVER_CERT_VERIFY, cvBody.AsSlice())
+		self.hsTranscript.AppendSlice(cvMsg.AsSlice())
+
+		let thFin = tls.HashDigest(alg, self.hsTranscript)
+		let sHsSec = match self.hsServerKeys {
+			.Some(k) => k.secret
+			.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsServerKeys"))
+		}
+		let finData = match tls.ComputeFinishedVerifyData(alg, sHsSec, thFin) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		let finMsg = EncodeQtlsMsg(QTLS_FINISHED, finData.AsSlice())
+		self.hsTranscript.AppendSlice(finMsg.AsSlice())
+
+		self.pendingCryptoHandshake.AppendSlice(cvMsg.AsSlice())
+		self.pendingCryptoHandshake.AppendSlice(finMsg.AsSlice())
+		.Ok(.())
+	}
+
+	fun OnServerHello(var self, rawMsg: Slice[U8], body: Slice[U8]) -> Unit ! QuicError {
+		if self.hsClientKeys.IsSome() {
+			return .Ok(.())
+		}
+		if body.Len() < 33 {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed ServerHello"))
+		}
+		var i: I64 = 0
+		for i < 32 {
+			self.peerEcdhPub[i] = body[i]
+			i += 1
+		}
+		let alpnLen = body[32] as I64
+		if 33 + alpnLen <= body.Len() {
+			self.negotiatedAlpn = BytesToString(body[33..33 + alpnLen])
+		}
+		self.hsTranscript.AppendSlice(rawMsg)
+		let shared = match crypto.X25519(self.localEcdhPriv, self.peerEcdhPub) {
+			.Ok(s) => s
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+		}
+		defer crypto.Zeroize(shared.AsSlice())
+		self.DeriveHandshakeAndAppKeys(shared)
+	}
+
+	fun OnServerCertVerify(var self, rawMsg: Slice[U8], body: Slice[U8]) -> Unit ! QuicError {
+		if body.Len() != 96 {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "malformed Server CertificateVerify"))
+		}
+		var srvPub: Array[U8, 32] = Array.Zero()
+		var sig: Array[U8, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			srvPub[i] = body[i]
+			i += 1
+		}
+		var j: I64 = 0
+		for j < 64 {
+			sig[j] = body[32 + j]
+			j += 1
+		}
+		if let .Some(expPub) = self.config.expectedServerEd25519Pub {
+			if !crypto.ConstantTimeEq(srvPub.AsSlice(), expPub.AsSlice()) {
+				return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "server Ed25519 public key pin mismatch"))
+			}
+		}
+		let alg = self.config.cipherSuite.HashAlg()
+		let thBeforeCv = tls.HashDigest(alg, self.hsTranscript)
+		if !crypto.Ed25519Verify(srvPub, thBeforeCv.AsSlice(), sig) {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "server CertificateVerify signature invalid"))
+		}
+		self.hsTranscript.AppendSlice(rawMsg)
+		.Ok(.())
+	}
+
+	fun OnServerFinished(var self, rawMsg: Slice[U8], body: Slice[U8]) -> Unit ! QuicError {
+		let alg = self.config.cipherSuite.HashAlg()
+		let thFin = tls.HashDigest(alg, self.hsTranscript)
+		let sHsSec = match self.hsServerKeys {
+			.Some(k) => k.secret
+			.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsServerKeys"))
+		}
+		let expected = match tls.ComputeFinishedVerifyData(alg, sHsSec, thFin) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		if !crypto.ConstantTimeEq(expected.AsSlice(), body) {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "server Finished MAC mismatch"))
+		}
+		self.hsTranscript.AppendSlice(rawMsg)
+
+		// Queue Client Finished in Handshake space
+		let thCli = tls.HashDigest(alg, self.hsTranscript)
+		let cHsSec = match self.hsClientKeys {
+			.Some(k) => k.secret
+			.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsClientKeys"))
+		}
+		let cFin = match tls.ComputeFinishedVerifyData(alg, cHsSec, thCli) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		let cFinMsg = EncodeQtlsMsg(QTLS_FINISHED, cFin.AsSlice())
+		self.pendingCryptoHandshake.AppendSlice(cFinMsg.AsSlice())
+		self.state = .Established
+		self.DiscardInitialKeys()
+		.Ok(.())
+	}
+
+	fun OnClientFinished(var self, body: Slice[U8]) -> Unit ! QuicError {
+		let alg = self.config.cipherSuite.HashAlg()
+		let thCli = tls.HashDigest(alg, self.hsTranscript)
+		let cHsSec = match self.hsClientKeys {
+			.Some(k) => k.secret
+			.None => return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing hsClientKeys"))
+		}
+		let expected = match tls.ComputeFinishedVerifyData(alg, cHsSec, thCli) {
+			.Ok(v) => v
+			.Err(e) => return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e))
+		}
+		if !crypto.ConstantTimeEq(expected.AsSlice(), body) {
+			return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, "client Finished MAC mismatch"))
+		}
+		self.handshakeConfirmed = true
+		self.state = .Established
+		self.pendingControlFrames.Push(.HandshakeDone)
+		_ = self.IssueNewConnectionId()
+		.Ok(.())
+	}
+}

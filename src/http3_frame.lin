@@ -1,0 +1,265 @@
+//! RFC 9114 HTTP/3 Frame Constants, `H3Settings`, and Wire / Zero-Copy Span Codecs.
+
+/// RFC 9114 §6.2 HTTP/3 Unidirectional Stream Types.
+pub const H3_STREAM_CONTROL: U64 = 0x00u64
+pub const H3_STREAM_PUSH: U64 = 0x01u64
+pub const H3_STREAM_QPACK_ENCODER: U64 = 0x02u64
+pub const H3_STREAM_QPACK_DECODER: U64 = 0x03u64
+
+/// RFC 9114 §7.2 HTTP/3 Frame Types.
+pub const H3_FRAME_DATA: U64 = 0x00u64
+pub const H3_FRAME_HEADERS: U64 = 0x01u64
+pub const H3_FRAME_CANCEL_PUSH: U64 = 0x03u64
+pub const H3_FRAME_SETTINGS: U64 = 0x04u64
+pub const H3_FRAME_PUSH_PROMISE: U64 = 0x05u64
+pub const H3_FRAME_GOAWAY: U64 = 0x07u64
+pub const H3_FRAME_MAX_PUSH_ID: U64 = 0x0Du64
+
+/// RFC 9114 §7.2.4 / RFC 9204 §5 HTTP/3 Setting Identifiers.
+pub const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: U64 = 0x01u64
+pub const H3_SETTING_MAX_FIELD_SECTION_SIZE: U64 = 0x06u64
+pub const H3_SETTING_QPACK_BLOCKED_STREAMS: U64 = 0x07u64
+
+/// Anti-DoS upper bounds for HTTP/3 frame decoding (fail-closed before allocation).
+pub const H3_MAX_FRAME_PAYLOAD_BYTES: U64 = 16_777_216u64
+pub const H3_MAX_HEADERS_FRAME_BYTES: U64 = 262_144u64
+pub const H3_MAX_SETTINGS_FRAME_BYTES: U64 = 65_536u64
+pub const H3_MAX_SETTINGS_COUNT: I64 = 64
+
+/// Parsed HTTP/3 SETTINGS values.
+pub struct H3Settings {
+	pub qpackMaxTableCapacity: U64 = 4096u64
+	pub maxFieldSectionSize: U64 = 65536u64
+	pub qpackBlockedStreams: U64 = 16u64
+}
+
+def H3Settings {
+	pub fun Default() -> H3Settings {
+		H3Settings{}
+	}
+}
+
+/// Decoded HTTP/3 frame (RFC 9114 §7.2).
+pub enum H3Frame {
+	Data(List[U8])
+	Headers(List[U8])
+	CancelPush(U64)
+	Settings(H3Settings)
+	PushPromise(U64, List[U8])
+	GoAway(U64)
+	MaxPushId(U64)
+}
+
+/// Zero-copy span descriptor for a decoded RFC 9114 HTTP/3 frame inside `raw`.
+pub struct H3FrameSpan {
+	pub frameType: U64
+	pub payloadStart: I64
+	pub payloadLen: I64
+}
+
+/// Zero-allocation HTTP/3 `DATA` frame encoder from a raw byte slice into `dst`.
+@Inline
+pub fun EncodeH3DataInto(dst: List[U8], payload: Slice[U8]) -> Unit ! QuicError {
+	let plen = payload.Len()
+	dst.Reserve(1 + VarintEncodedLen(plen as U64) + plen)
+	dst.Push(0x00u8)
+	try AppendVarint(dst, plen as U64)
+	if plen > 0 {
+		dst.AppendSlice(payload)
+	}
+	.Ok(.())
+}
+
+/// Zero-allocation HTTP/3 `HEADERS` frame encoder from a raw QPACK slice into `dst`.
+@Inline
+pub fun EncodeH3HeadersInto(dst: List[U8], encodedFields: Slice[U8]) -> Unit ! QuicError {
+	let flen = encodedFields.Len()
+	dst.Reserve(1 + VarintEncodedLen(flen as U64) + flen)
+	dst.Push(0x01u8)
+	try AppendVarint(dst, flen as U64)
+	if flen > 0 {
+		dst.AppendSlice(encodedFields)
+	}
+	.Ok(.())
+}
+
+/// Zero-allocation RFC 9114 HTTP/3 frame header & bounds decoder at `raw[off..]`.
+/// Rejects HTTP/2-reserved frame types (`0x02`, `0x06`, `0x08`, `0x09`) and oversized/truncated payloads.
+@Inline
+pub fun DecodeH3FrameSpan(raw: Slice[U8], off: I64) -> struct(H3FrameSpan, I64) ! QuicError {
+	let ftDec = try DecodeVarint(raw, off)
+	let ftype = ftDec.value
+	if ftype == 0x02u64 || ftype == 0x06u64 || ftype == 0x08u64 || ftype == 0x09u64 {
+		return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HTTP/2 reserved frame type forbidden in HTTP/3"))
+	}
+	let lenDec = try DecodeVarint(raw, ftDec.nextOffset)
+	let start = lenDec.nextOffset
+	if lenDec.value > H3_MAX_FRAME_PAYLOAD_BYTES || lenDec.value > (raw.Len() - start) as U64 {
+		return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "truncated or oversized HTTP/3 frame payload"))
+	}
+	if (ftype == H3_FRAME_HEADERS || ftype == H3_FRAME_PUSH_PROMISE) && lenDec.value > H3_MAX_HEADERS_FRAME_BYTES {
+		return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS frame exceeds safety limit"))
+	}
+	if ftype == H3_FRAME_SETTINGS && lenDec.value > H3_MAX_SETTINGS_FRAME_BYTES {
+		return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/3 SETTINGS frame exceeds safety limit"))
+	}
+	let plen = lenDec.value as I64
+	.Ok(.(H3FrameSpan{ frameType: ftype; payloadStart: start; payloadLen: plen }, start + plen))
+}
+
+/// Encodes a single RFC 9114 HTTP/3 frame into `dst`.
+pub fun EncodeH3Frame(dst: List[U8], frame: H3Frame) -> Unit ! QuicError {
+	match frame {
+		.Data(payload) => {
+			try EncodeH3DataInto(dst, payload.AsSlice())
+		}
+		.Headers(encodedFields) => {
+			try EncodeH3HeadersInto(dst, encodedFields.AsSlice())
+		}
+		.CancelPush(pushId) => {
+			let bodyLen = VarintEncodedLen(pushId)
+			if bodyLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			try AppendVarint(dst, H3_FRAME_CANCEL_PUSH)
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, pushId)
+		}
+		.Settings(s) => {
+			let l1 = VarintEncodedLen(s.qpackMaxTableCapacity)
+			let l2 = VarintEncodedLen(s.maxFieldSectionSize)
+			let l3 = VarintEncodedLen(s.qpackBlockedStreams)
+			if l1 == 0 || l2 == 0 || l3 == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			let bodyLen = 3 + l1 + l2 + l3
+			dst.Reserve(2 + bodyLen)
+			try AppendVarint(dst, H3_FRAME_SETTINGS)
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, H3_SETTING_QPACK_MAX_TABLE_CAPACITY)
+			try AppendVarint(dst, s.qpackMaxTableCapacity)
+			try AppendVarint(dst, H3_SETTING_MAX_FIELD_SECTION_SIZE)
+			try AppendVarint(dst, s.maxFieldSectionSize)
+			try AppendVarint(dst, H3_SETTING_QPACK_BLOCKED_STREAMS)
+			try AppendVarint(dst, s.qpackBlockedStreams)
+		}
+		.PushPromise(pushId, encodedFields) => {
+			let idLen = VarintEncodedLen(pushId)
+			if idLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			let bodyLen = idLen + encodedFields.Len()
+			dst.Reserve(1 + VarintEncodedLen(bodyLen as U64) + bodyLen)
+			try AppendVarint(dst, H3_FRAME_PUSH_PROMISE)
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, pushId)
+			if encodedFields.Len() > 0 {
+				dst.AppendSlice(encodedFields.AsSlice())
+			}
+		}
+		.GoAway(streamId) => {
+			let bodyLen = VarintEncodedLen(streamId)
+			if bodyLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			try AppendVarint(dst, H3_FRAME_GOAWAY)
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, streamId)
+		}
+		.MaxPushId(pushId) => {
+			let bodyLen = VarintEncodedLen(pushId)
+			if bodyLen == 0 {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			try AppendVarint(dst, H3_FRAME_MAX_PUSH_ID)
+			try AppendVarint(dst, bodyLen as U64)
+			try AppendVarint(dst, pushId)
+		}
+	}
+	.Ok(.())
+}
+
+/// Decodes a single RFC 9114 HTTP/3 frame at `raw[off..]`, returning `(frame, nextOffset)`.
+/// Rejects HTTP/2-reserved frame types (`0x02`, `0x06`, `0x08`, `0x09`) with `H3_FRAME_UNEXPECTED`.
+pub fun DecodeH3Frame(raw: Slice[U8], off: I64) -> struct(H3Frame, I64) ! QuicError {
+	let .(span, nextOff) = try DecodeH3FrameSpan(raw, off)
+	let ftype = span.frameType
+	let plen = span.payloadLen
+	let pslice = raw[span.payloadStart..nextOff]
+
+	if ftype == H3_FRAME_DATA {
+		let d = List[U8].WithCapacity(plen)
+		if plen > 0 {
+			d.AppendSlice(pslice)
+		}
+		return .Ok(.(H3Frame.Data(d), nextOff))
+	}
+	if ftype == H3_FRAME_HEADERS {
+		let h = List[U8].WithCapacity(plen)
+		if plen > 0 {
+			h.AppendSlice(pslice)
+		}
+		return .Ok(.(H3Frame.Headers(h), nextOff))
+	}
+	if ftype == H3_FRAME_CANCEL_PUSH {
+		let idDec = try DecodeVarint(pslice, 0)
+		if idDec.nextOffset != pslice.Len() {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "trailing bytes in CANCEL_PUSH frame"))
+		}
+		return .Ok(.(H3Frame.CancelPush(idDec.value), nextOff))
+	}
+	if ftype == H3_FRAME_SETTINGS {
+		var settings = H3Settings.Default()
+		let seenIds: List[U64] = []
+		var soff: I64 = 0
+		for soff < pslice.Len() {
+			if seenIds.Len() >= H3_MAX_SETTINGS_COUNT {
+				return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "too many HTTP/3 SETTINGS entries"))
+			}
+			let idDec = try DecodeVarint(pslice, soff)
+			let valDec = try DecodeVarint(pslice, idDec.nextOffset)
+			soff = valDec.nextOffset
+			if idDec.value == 0x02u64 || idDec.value == 0x03u64 || idDec.value == 0x04u64 || idDec.value == 0x05u64 {
+				return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/2 reserved setting forbidden in HTTP/3"))
+			}
+			var si: I64 = 0
+			for si < seenIds.Len() {
+				if seenIds[si] == idDec.value {
+					return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "duplicate HTTP/3 setting identifier"))
+				}
+				si += 1
+			}
+			seenIds.Push(idDec.value)
+			if idDec.value == H3_SETTING_QPACK_MAX_TABLE_CAPACITY {
+				settings.qpackMaxTableCapacity = valDec.value
+			} else if idDec.value == H3_SETTING_MAX_FIELD_SECTION_SIZE {
+				settings.maxFieldSectionSize = valDec.value
+			} else if idDec.value == H3_SETTING_QPACK_BLOCKED_STREAMS {
+				settings.qpackBlockedStreams = valDec.value
+			}
+		}
+		return .Ok(.(H3Frame.Settings(settings), nextOff))
+	}
+	if ftype == H3_FRAME_PUSH_PROMISE {
+		let idDec = try DecodeVarint(pslice, 0)
+		let rest = List[U8].WithCapacity(pslice.Len() - idDec.nextOffset)
+		rest.AppendSlice(pslice[idDec.nextOffset..pslice.Len()])
+		return .Ok(.(H3Frame.PushPromise(idDec.value, rest), nextOff))
+	}
+	if ftype == H3_FRAME_GOAWAY {
+		let idDec = try DecodeVarint(pslice, 0)
+		if idDec.nextOffset != pslice.Len() {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "trailing bytes in GOAWAY frame"))
+		}
+		return .Ok(.(H3Frame.GoAway(idDec.value), nextOff))
+	}
+	if ftype == H3_FRAME_MAX_PUSH_ID {
+		let idDec = try DecodeVarint(pslice, 0)
+		if idDec.nextOffset != pslice.Len() {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "trailing bytes in MAX_PUSH_ID frame"))
+		}
+		return .Ok(.(H3Frame.MaxPushId(idDec.value), nextOff))
+	}
+	// RFC 9114 §7.2.8: unknown extension frames are ignored by skipping their payload.
+	.Ok(.(H3Frame.Data([]), nextOff))
+}

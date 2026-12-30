@@ -1,0 +1,375 @@
+//! RFC 9000 §19 Zero-Allocation QUIC Frame Span Scanner (`DecodeFramesSpansInto`).
+
+/// Zero-allocation QUIC frame scanner over decrypted packet `payload`, writing `QuicFrameSpan`
+/// records into reusable buffer `dst` (cleared first) while enforcing all RFC 9000 §19 bounds.
+pub fun DecodeFramesSpansInto(payload: Slice[U8], dst: List[QuicFrameSpan]) -> Unit ! QuicError {
+	dst.Clear()
+	var off: I64 = 0
+	let n = payload.Len()
+	for off < n {
+		if dst.Len() >= MAX_FRAMES_PER_PACKET {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "frame count exceeds per-packet limit"))
+		}
+		let b0 = payload[off]
+		var ft: U64 = 0u64
+		if b0 < 0x40u8 {
+			ft = b0 as U64
+			off += 1
+		} else {
+			let ftDec = try DecodeVarint(payload, off)
+			ft = ftDec.value
+			off = ftDec.nextOffset
+		}
+
+		// Hot 1-RTT frames checked first: STREAM and ACK.
+		if ft >= 0x08u64 && ft <= 0x0Fu64 {
+			let hasOff = (ft & 0x04u64) != 0u64
+			let hasLen = (ft & 0x02u64) != 0u64
+			let fin = (ft & 0x01u64) != 0u64
+			let sid = try DecodeVarint(payload, off)
+			off = sid.nextOffset
+			var soff: U64 = 0u64
+			if hasOff {
+				let od = try DecodeVarint(payload, off)
+				soff = od.value
+				off = od.nextOffset
+			}
+			let slen: I64 = if hasLen {
+				let ld = try DecodeVarint(payload, off)
+				off = ld.nextOffset
+				if ld.value > MAX_VARINT - soff {
+					return .Err(QuicError.New(
+						.FrameEncoding,
+						ERR_FRAME_ENCODING_ERROR,
+						"STREAM frame offset + length exceeds 2^62 - 1",
+					))
+				}
+				if ld.value > 65536u64 || ld.value > (n - off) as U64 {
+					return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated STREAM frame"))
+				}
+				ld.value as I64
+			} else {
+				let rem = n - off
+				if rem as U64 > MAX_VARINT - soff {
+					return .Err(QuicError.New(
+						.FrameEncoding,
+						ERR_FRAME_ENCODING_ERROR,
+						"STREAM frame offset + length exceeds 2^62 - 1",
+					))
+				}
+				rem
+			}
+			let dataStart = off
+			off += slen
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: sid.value
+				offset: soff
+				fin: fin
+				dataStart: dataStart
+				dataLen: slen
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x02u64 || ft == 0x03u64 {
+			let laDec = try DecodeVarint(payload, off)
+			let adDec = try DecodeVarint(payload, laDec.nextOffset)
+			let rcDec = try DecodeVarint(payload, adDec.nextOffset)
+			off = rcDec.nextOffset
+			if rcDec.value > MAX_ACK_RANGES as U64 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "too many ACK ranges"))
+			}
+			let firstRangeDec = try DecodeVarint(payload, off)
+			off = firstRangeDec.nextOffset
+			if firstRangeDec.value > laDec.value {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ACK first range underflow"))
+			}
+			var smallest = laDec.value - firstRangeDec.value
+			var ri: U64 = 0u64
+			for ri < rcDec.value {
+				let gapDec = try DecodeVarint(payload, off)
+				let rlenDec = try DecodeVarint(payload, gapDec.nextOffset)
+				off = rlenDec.nextOffset
+				let step = gapDec.value + 2u64
+				if step > smallest {
+					return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ACK range gap underflow"))
+				}
+				let lg = smallest - step
+				if rlenDec.value > lg {
+					return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ACK range length underflow"))
+				}
+				smallest = lg - rlenDec.value
+				ri += 1u64
+			}
+			if ft == 0x03u64 {
+				let e1 = try DecodeVarint(payload, off)
+				let e2 = try DecodeVarint(payload, e1.nextOffset)
+				let e3 = try DecodeVarint(payload, e2.nextOffset)
+				off = e3.nextOffset
+			}
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: 0u64
+				fin: false
+				dataStart: 0
+				dataLen: 0
+				ackLargest: laDec.value
+				ackDelay: adDec.value
+				ackRangeCount: rcDec.value as I64 + 1
+			})
+			continue
+		}
+		if ft == 0x00u64 {
+			let start = off - 1
+			var padCount: I64 = 1
+			for off < n && payload[off] == 0x00u8 {
+				padCount += 1
+				off += 1
+			}
+			dst.Push(QuicFrameSpan{
+				frameType: 0x00u64
+				streamId: 0u64
+				offset: 0u64
+				fin: false
+				dataStart: start
+				dataLen: padCount
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x01u64 || ft == 0x1Eu64 {
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: 0u64
+				fin: false
+				dataStart: 0
+				dataLen: 0
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x06u64 {
+			let coff = try DecodeVarint(payload, off)
+			let clen = try DecodeVarint(payload, coff.nextOffset)
+			off = clen.nextOffset
+			if clen.value > MAX_VARINT - coff.value {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "CRYPTO frame offset + length exceeds 2^62 - 1"))
+			}
+			if clen.value > 65536u64 || clen.value > (n - off) as U64 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated CRYPTO frame"))
+			}
+			let csz = clen.value as I64
+			let dataStart = off
+			off += csz
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: coff.value
+				fin: false
+				dataStart: dataStart
+				dataLen: csz
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x04u64 {
+			let sid = try DecodeVarint(payload, off)
+			let ec = try DecodeVarint(payload, sid.nextOffset)
+			let fs = try DecodeVarint(payload, ec.nextOffset)
+			off = fs.nextOffset
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: sid.value
+				offset: fs.value
+				fin: false
+				dataStart: 0
+				dataLen: 0
+				ackLargest: ec.value
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x05u64 {
+			let sid = try DecodeVarint(payload, off)
+			let ec = try DecodeVarint(payload, sid.nextOffset)
+			off = ec.nextOffset
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: sid.value
+				offset: 0u64
+				fin: false
+				dataStart: 0
+				dataLen: 0
+				ackLargest: ec.value
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x07u64 {
+			let tlen = try DecodeVarint(payload, off)
+			off = tlen.nextOffset
+			if tlen.value == 0u64 || tlen.value > 4096u64 || tlen.value > (n - off) as U64 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid NEW_TOKEN frame"))
+			}
+			let tsz = tlen.value as I64
+			let dataStart = off
+			off += tsz
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: 0u64
+				fin: false
+				dataStart: dataStart
+				dataLen: tsz
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x10u64 || ft == 0x14u64 || ft == 0x19u64 {
+			let v = try DecodeVarint(payload, off)
+			off = v.nextOffset
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: v.value
+				fin: false
+				dataStart: 0
+				dataLen: 0
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x11u64 || ft == 0x15u64 {
+			let sid = try DecodeVarint(payload, off)
+			let md = try DecodeVarint(payload, sid.nextOffset)
+			off = md.nextOffset
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: sid.value
+				offset: md.value
+				fin: false
+				dataStart: 0
+				dataLen: 0
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x12u64 || ft == 0x13u64 {
+			let ms = try DecodeVarint(payload, off)
+			off = ms.nextOffset
+			if ms.value > (1u64 << 60u64) {
+				return .Err(QuicError.New(.StreamLimit, ERR_FRAME_ENCODING_ERROR, "MAX_STREAMS exceeds 2^60"))
+			}
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: ms.value
+				fin: ft == 0x12u64
+				dataStart: 0
+				dataLen: 0
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x18u64 {
+			let seq = try DecodeVarint(payload, off)
+			let ret = try DecodeVarint(payload, seq.nextOffset)
+			off = ret.nextOffset
+			if ret.value > seq.value || off >= n {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid NEW_CONNECTION_ID"))
+			}
+			let cidLen = payload[off] as I64
+			off += 1
+			if cidLen < 1 || cidLen > MAX_CID_LEN || off + cidLen + 16 > n {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated NEW_CONNECTION_ID"))
+			}
+			let dataStart = off
+			off += cidLen + 16
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: seq.value
+				offset: ret.value
+				fin: false
+				dataStart: dataStart
+				dataLen: cidLen
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x1Au64 || ft == 0x1Bu64 {
+			if off + 8 > n {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated PATH frame"))
+			}
+			let dataStart = off
+			off += 8
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: 0u64
+				offset: 0u64
+				fin: false
+				dataStart: dataStart
+				dataLen: 8
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		if ft == 0x1Cu64 || ft == 0x1Du64 {
+			let isApp = ft == 0x1Du64
+			let ec = try DecodeVarint(payload, off)
+			off = ec.nextOffset
+			var ftype: U64 = 0u64
+			if !isApp {
+				let ftd = try DecodeVarint(payload, off)
+				ftype = ftd.value
+				off = ftd.nextOffset
+			}
+			let rlen = try DecodeVarint(payload, off)
+			off = rlen.nextOffset
+			if rlen.value > 1024u64 || rlen.value > (n - off) as U64 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated CONNECTION_CLOSE"))
+			}
+			let rsz = rlen.value as I64
+			let dataStart = off
+			off += rsz
+			dst.Push(QuicFrameSpan{
+				frameType: ft
+				streamId: ec.value
+				offset: ftype
+				fin: isApp
+				dataStart: dataStart
+				dataLen: rsz
+				ackLargest: 0u64
+				ackDelay: 0u64
+				ackRangeCount: 0
+			})
+			continue
+		}
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "unknown QUIC frame type"))
+	}
+	.Ok(.())
+}
