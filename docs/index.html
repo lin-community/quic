@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>quic 0.1.7 · Pure-Lin QUIC v1 &amp; HTTP/3 Transport Engine for Lin Programming Language</title>
+  <meta name="description" content="quic 0.1.7 for the Lin Programming Language (Lin Lang): pure-Lin RFC 9000/9001/9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK engine (0 unsafe, 0 FFI) with strict Sans-IO core, header protection, volatile secret zeroization, 3x anti-amplification Retry, connection migration, and batch UDP.">
+  <link rel="canonical" href="https://lin-community.github.io/quic/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/quic/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/quic/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/quic/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="quic · Lin Programming Language">
+  <meta property="og:title" content="quic 0.1.7 · Pure-Lin QUIC v1 &amp; HTTP/3 Engine for Lin Lang">
+  <meta property="og:description" content="Strict Sans-IO RFC 9000/9001/9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK in pure Lin (0 unsafe, 0 FFI): 459 MB/s zero-alloc 1-RTT AEAD, 7.06 GB/s H3 frame spans, and batch UDP.">
+  <meta property="og:url" content="https://lin-community.github.io/quic/">
+  <meta property="og:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="quic 0.1.7 · Pure-Lin QUIC v1 &amp; HTTP/3 for Lin Programming Language">
+  <meta name="twitter:description" content="Pure-Lin Sans-IO QUIC v1, HTTP/3, and QPACK transport engine: 0 unsafe, 0 FFI, RFC 9001 A.1-A.5 vectors, 3x anti-amplification Retry, Cubic/NewReno, and batch UDP.">
+  <meta name="twitter:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "quic",
+    "alternateName": "quic for Lin Programming Language",
+    "applicationCategory": "NetworkingApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.7",
+    "codeRepository": "https://github.com/lin-community/quic",
+    "url": "https://lin-community.github.io/quic/",
+    "description": "Pure-Lin RFC 9000/9001/9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK transport engine with strict Sans-IO state machine, header protection, volatile secret zeroization, anti-amplification Retry, connection migration, and native batch UDP adapter."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/quic.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18-3-3.5-3-14.5 0-18Z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#inspector">Skip to packet inspector</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/quic.svg" width="30" height="30" alt="">
+        <span class="brand-word">quic</span>
+        <span class="brand-ver">v0.1.7</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#inspector">Inspector</a>
+        <a href="#rfcs">RFC Matrix</a>
+        <a href="#capabilities">Protocol Stack</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/quiche-quinn-quic-go/">vs quiche/quinn</a>
+        <a href="guides/sans-io-quic-http3/">Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/quic" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.7 &middot; 0 unsafe &middot; 0 FFI &middot; Strict Sans-IO</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">Pure-Lin QUIC v1 &amp; HTTP/3 transport engine.</h1>
+          <p class="hero-lead">
+            <strong>quic</strong> implements RFC 9000/9001/9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK for the <strong>Lin Programming Language</strong>: strict Sans-IO core decoupled from sockets, RFC 9001 Appendix A.1&ndash;A.5 verified packet/header protection, volatile secret zeroization, 3&times; anti-amplification Retry, connection migration, and native batch UDP.
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#inspector">
+              <svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg>
+              <span>Inspect Packet &amp; Recovery</span>
+            </a>
+            <a class="btn secondary" href="guides/sans-io-quic-http3/">
+              <span>Sans-IO HTTP/3 Guide</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/quic">
+              <span>lin add lin-community/quic</span>
+              <span class="copied-tag" data-copy-label>Copy</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">459.0 MB/s</div>
+              <div class="kpi-lbl">1-RTT AEAD zero-alloc</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">1007.4 MB/s</div>
+              <div class="kpi-lbl">Frame spans (0 B alloc)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">7.06 GB/s</div>
+              <div class="kpi-lbl">H3 frame spans (135 ns)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">31 / 31</div>
+              <div class="kpi-lbl">Tests &middot; 4 build targets</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>Sans-IO QUIC v1 + HTTP/3 Quick Start</span>
+            <button class="code-copy" type="button" data-copy="import quic
+
+let cfg = quic.QuicConfig.DefaultClient(&quot;example.local&quot;)
+var conn = try quic.QuicConnection.NewClient(&quot;127.0.0.1:4433&quot;, cfg, 12345u64)
+var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Sans-IO transmit/receive loop:
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// send dgram via your QuicUdpTransport implementation
+	}
+	.None => {}
+}
+// Once established:
+// let req = quic.H3Request.Get(&quot;example.local&quot;, &quot;/health&quot;)
+// let sid = try h3.SendRequest(conn, req)">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import quic
+
+let cfg = quic.QuicConfig.DefaultClient("example.local")
+var conn = try quic.QuicConnection.NewClient("127.0.0.1:4433", cfg, 12345u64)
+var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Sans-IO transmit/receive loop:
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// send dgram via your QuicUdpTransport implementation
+	}
+	.None => {}
+}
+// Once established:
+// let req = quic.H3Request.Get("example.local", "/health")
+// let sid = try h3.SendRequest(conn, req)</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="inspector" aria-labelledby="inspTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Interactive Proof Block</div>
+          <h2 id="inspTitle">QUIC v1 / HTTP/3 Packet &amp; Loss-Recovery Frame Inspector</h2>
+          <p>Switch packet number spaces, application framing layers, and RFC 9002 recovery presets to inspect wire-level header/AEAD overhead, state transitions, README-verified benchmarks, and copyable Lin <code>quic</code> code.</p>
+        </div>
+
+        <div class="inspector-grid">
+          <div class="panel">
+            <div class="ctrl-block">
+              <h3>1. Packet Space (RFC 9000 / 9001)</h3>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-group="space" data-value="initial">Initial</button>
+                <button class="seg-btn" type="button" data-group="space" data-value="handshake">Handshake</button>
+                <button class="seg-btn active" type="button" data-group="space" data-value="1rtt">1-RTT</button>
+                <button class="seg-btn" type="button" data-group="space" data-value="retry">Retry</button>
+              </div>
+            </div>
+
+            <div class="ctrl-block">
+              <h3>2. Application Framing Layer</h3>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="layer" data-value="h3">HTTP/3 + QPACK</button>
+                <button class="seg-btn" type="button" data-group="layer" data-value="raw">Raw QUIC Streams</button>
+              </div>
+            </div>
+
+            <div class="ctrl-block">
+              <h3>3. Loss Recovery &amp; Congestion Preset (RFC 9002)</h3>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="loss" data-value="cubic0">Cubic &middot; 0% Loss</button>
+                <button class="seg-btn" type="button" data-group="loss" data-value="cubic15">Cubic &middot; 15% Loss/Reorder</button>
+                <button class="seg-btn" type="button" data-group="loss" data-value="newreno_nat">NewReno &middot; NAT Migration</button>
+              </div>
+            </div>
+
+            <div class="wire-box">
+              <div class="wire-title">
+                <span id="quicWireMeta">Short Header &middot; 1-RTT</span>
+              </div>
+              <div class="wire-bar" id="quicWireBar" aria-live="polite"></div>
+              <div class="metric-row" id="quicMetrics"></div>
+              <div class="flow-steps" id="quicFlow"></div>
+            </div>
+
+            <div class="posture-badges" id="quicBadges"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>Generated Lin quic Configuration &amp; Loop</span>
+              <button class="code-copy" id="copyQuicCode" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>Copy Code</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="quicCodeOut"></code></pre>
+            <div class="code-head">
+              <span>Verified Lin 0.22.0 Benchmarks (aarch64-macos, --opt speed)</span>
+            </div>
+            <pre class="code-pre"><code id="quicBenchOut"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="rfcs" aria-labelledby="rfcTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Standards Compliance</div>
+          <h2 id="rfcTitle">RFC &amp; Protocol Specification Matrix</h2>
+          <p>Built from the ground up in pure Lin depending only on <code>lin-community/tls (&gt;=0.5.0)</code> and <code>lin-community/bytes (&gt;=0.3.6)</code> with zero <code>unsafe</code> blocks and zero non-test C/FFI calls.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Specification</th>
+                <th>Implemented Scope</th>
+                <th>Key Public APIs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>RFC 9000</strong><br>QUIC v1 Transport</td>
+                <td>Long/Short headers, variable-length integers, multiplexed streams, connection &amp; stream flow control (<code>MAX_DATA</code>, <code>MAX_STREAM_DATA</code>, <code>MAX_STREAMS</code>, <code>RESET_STREAM</code>, <code>STOP_SENDING</code>), <code>&lt;= 3x</code> anti-amplification, §10.3 Stateless Reset, §17.2.1 Version Negotiation, CID pool &amp; <code>PATH_CHALLENGE</code>/<code>PATH_RESPONSE</code> migration.</td>
+                <td><code>QuicConnection</code>, <code>QuicConfig</code>, <code>DeriveStatelessResetToken</code>, <code>BuildStatelessResetPacket</code>, <code>VerifyStatelessResetPacket</code>, <code>BuildVersionNegotiationPacket</code>, <code>ParseVersionNegotiationPacket</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9001</strong><br>TLS &amp; Packet Protection</td>
+                <td>QUIC v1 Initial salt (<code>0x38762cf7...</code>), <code>HKDF-Expand-Label</code> (<code>client in</code>, <code>server in</code>, <code>quic key</code>, <code>quic iv</code>, <code>quic hp</code>, <code>quic ku</code>), AES-128/256-GCM + AES-ECB HP, ChaCha20-Poly1305 + ChaCha20 HP, X25519 + Ed25519 handshake, §5.8 Retry Integrity Tag, volatile secret zeroization, Appendix A.1&ndash;A.5 golden vectors.</td>
+                <td><code>QuicCipherSuite</code>, <code>QuicPacketKeys</code>, <code>DerivePacketKeys</code>, <code>ParsePacketHeaderBounds</code>, <code>UnprotectPacketInto</code>, <code>QuicV1InitialSalt</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9002</strong><br>Loss Recovery &amp; CC</td>
+                <td><code>RttEstimator</code> (<code>latestRtt</code>, <code>smoothedRtt</code>, <code>rttVar</code>, <code>minRtt</code>), exponential PTO backoff, packet-threshold (<code>3</code>) and time-threshold (<code>9/8 * max(srtt, latest_rtt)</code>) loss detection, selective ACK range tracking, NewReno &amp; Cubic CWND with pacing.</td>
+                <td><code>LossDetectionState</code>, <code>RttEstimator</code>, <code>CongestionController</code>, <code>CongestionAlgorithm</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9114</strong><br>HTTP/3</td>
+                <td>Unidirectional Control Stream (<code>SETTINGS</code> / <code>GOAWAY</code>), bidirectional request/response <code>HEADERS</code> &amp; <code>DATA</code> framing, zero-allocation span codecs, plus live native <code>H3Server</code> / <code>H3Client</code> over batch UDP.</td>
+                <td><code>H3Connection</code>, <code>H3Settings</code>, <code>H3Request</code>, <code>H3Response</code>, <code>EncodeH3DataInto</code>, <code>EncodeH3HeadersInto</code>, <code>DecodeH3FrameSpan</code>, <code>H3Server</code>, <code>H3Client</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9204</strong><br>QPACK Header Compression</td>
+                <td>Full 99-entry QPACK static table with O(1) length + first-byte dispatch, FIFO dynamic table, and low-allocation <code>*Into</code> header encode/decode routines.</td>
+                <td><code>QpackDynamicTable</code>, <code>QpackEncodeHeadersInto</code>, <code>QpackDecodeHeadersInto</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="capabilities" aria-labelledby="capTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Architecture</div>
+          <h2 id="capTitle">Six Engineering Pillars for Deterministic Transport</h2>
+          <p>Every hot-path codec, cryptographic transform, and state transition isolates cleanly from OS I/O so the exact same code passes deterministic loss/migration simulation and runs on native batch UDP.</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>Strict Sans-IO Core</h3>
+            <p><code>QuicConnection</code> drives all protocol timers and framing via <code>OnDatagramReceived</code> and <code>PollTransmit</code> behind the <code>QuicUdpTransport</code> / <code>QuicBatchUdpTransport</code> DIP traits. Compiles cleanly on <code>native</code>, <code>x86_64-linux</code>, <code>x86_64-windows</code>, and <code>wasm32-wasi</code>.</p>
+            <div class="card-meta">src/conn_*.lin &middot; src/transport.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></div>
+            <h3>RFC 9001 Vectors &amp; Zeroization</h3>
+            <p>Byte-exact verification against RFC 9001 Appendix A.1&ndash;A.5 golden vectors, constant-time Retry and Ed25519 checks, and volatile secret zeroization whenever Initial/Handshake keys are discarded, updated, or closed.</p>
+            <div class="card-meta">src/crypto.lin &middot; src/crypto_hp.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>Anti-Amplification &amp; Anti-Replay</h3>
+            <p>Enforces <code>&lt;= 3x</code> pre-validation and post-migration amplification budgets, stateless HMAC-SHA256 Retry tokens, constant-time Stateless Reset verification, and keeps 0-RTT early data disabled by default unless an anti-replay guard is explicitly installed.</p>
+            <div class="card-meta">src/packet_special.lin &middot; RFC 9000 §8.1/§10.3</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg></div>
+            <h3>RFC 9002 Recovery &amp; Pacing</h3>
+            <p>Three independent packet number spaces, <code>kPacketThreshold = 3</code> and <code>9/8</code> RTT time-threshold fast retransmit, exponential PTO backoff, and selectable <code>NewReno</code> or <code>Cubic</code> congestion control with pacing.</p>
+            <div class="card-meta">src/recovery.lin &middot; src/congestion.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>Zero-Allocation Span Codecs</h3>
+            <p>Dedicated <code>*Into</code> and span APIs (<code>UnprotectPacketInto</code>, <code>DecodeFramesSpansInto</code>, <code>EncodeStreamFrameSlice</code>, <code>DecodeH3FrameSpan</code>) cut heap allocations to <code>0 B / 0</code> on 1-RTT packet protection, QUIC framing, and HTTP/3 framing.</p>
+            <div class="card-meta">src/frame_span.lin &middot; src/http3_frame.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg></div>
+            <h3>Native Batch UDP &amp; Migration</h3>
+            <p>Under <code>@file:When(BuildTarget.HAS_NET &amp;&amp; BuildTarget.HAS_THREADS)</code>, <code>NativeUdpTransport</code> wires <code>std.net.UdpSocket</code> batch syscalls (<code>SendBatch</code>/<code>RecvBatch</code>/<code>SendToBatch</code>/<code>RecvFromBatch</code>) and UDP GSO/GRO probing directly into <code>H3Server</code> &amp; <code>H3Client</code>.</p>
+            <div class="card-meta">src/udp_transport.lin &middot; HAS_NET &amp;&amp; HAS_THREADS</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Verified Lin 0.22.0 Evidence</div>
+          <h2 id="benchTitle">Microbenchmarks &amp; Cross-Target Verification</h2>
+          <p>Measured directly with <code>lin bench --opt speed --time 200ms --samples 5 .</code> on <code>aarch64-macos</code> (<code>Lin 0.22.0</code>, <code>quic 0.1.7</code>). Zero-warning checks pass on <code>native</code>, <code>x86_64-linux</code>, <code>x86_64-windows</code>, and <code>wasm32-wasi</code> (with <code>--include-tests</code>); all <code>31/31</code> tests pass under default, <code>--opt speed</code>, and <code>--race</code>.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th>Median</th>
+                <th>Mean</th>
+                <th>Throughput</th>
+                <th>Allocs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchQuicVarintEncodeDecode</code></td>
+                <td><strong>316.8 ns</strong></td>
+                <td>363.9 ns</td>
+                <td>-</td>
+                <td>0 B / 0</td>
+              </tr>
+              <tr>
+                <td><code>BenchQuic1RttProtectUnprotect1KB</code></td>
+                <td>8.3 &mu;s</td>
+                <td>8.4 &mu;s</td>
+                <td>118.1 MB/s</td>
+                <td>2.5 KB / 8</td>
+              </tr>
+              <tr>
+                <td><code>BenchQuic1RttProtectUnprotectInto1KB</code> (zero-alloc)</td>
+                <td><strong>2.1 &mu;s</strong></td>
+                <td>2.4 &mu;s</td>
+                <td><strong>459.0 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchQuicFrameEncodeDecode</code></td>
+                <td>3.8 &mu;s</td>
+                <td>4.2 &mu;s</td>
+                <td>129.9 MB/s</td>
+                <td>930 B / 8</td>
+              </tr>
+              <tr>
+                <td><code>BenchQuicFrameEncodeDecodeSpans</code> (zero-alloc)</td>
+                <td><strong>484.7 ns</strong></td>
+                <td>532.9 ns</td>
+                <td><strong>1007.4 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchQpackEncodeDecodeHeaders</code></td>
+                <td>3.7 &mu;s</td>
+                <td>5.3 &mu;s</td>
+                <td>-</td>
+                <td>506 B / 6</td>
+              </tr>
+              <tr>
+                <td><code>BenchQpackEncodeDecodeHeadersInto</code></td>
+                <td><strong>1.9 &mu;s</strong></td>
+                <td>1.9 &mu;s</td>
+                <td>-</td>
+                <td><strong>34 B / 2</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchH3FrameEncodeDecode</code></td>
+                <td>631.9 ns</td>
+                <td>635.2 ns</td>
+                <td>1.51 GB/s</td>
+                <td>1.0 KB / 2</td>
+              </tr>
+              <tr>
+                <td><code>BenchH3FrameEncodeDecodeSpan</code> (zero-alloc)</td>
+                <td><strong>135.1 ns</strong></td>
+                <td>135.6 ns</td>
+                <td><strong>7.06 GB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>Honest Scope Notes:</strong> All <code>31/31</code> unit, RFC 9001 Appendix A.1&ndash;A.5 golden vector, security/fault-injection (tampered headers, fixed/reserved bits, truncated packets/varints, 3&times; anti-amplification, stateless reset, version negotiation, stream/connection flow control, <code>MAX_STREAMS</code>, selective ACK &amp; loss-recovery edges), volatile zeroization, concurrent UDP loopback <code>--race</code>, simulated 15% loss/reorder, and NAT-rebinding migration tests pass under default, <code>--opt speed</code>, and <code>--race</code> modes. External interoperability testing against <code>curl</code> / <code>quic-go</code> and 24-hour <code>x86_64-linux</code> production soak testing have not yet been run.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Deep Dives</div>
+          <h2 id="deepTitle">Ecosystem Comparison &amp; Hands-On Engineering Guide</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="vs/quiche-quinn-quic-go/">
+            <div>
+              <h3>quic (Lin) vs quiche, quinn &amp; quic-go</h3>
+              <p>An honest technical comparison across pure-Lin zero-FFI Sans-IO architecture, RFC 9000/9001/9114 coverage, zero-alloc span codecs, verified benchmarks, and current interoperability maturity.</p>
+            </div>
+            <span class="link-card-cta">Read Comparison <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="guides/sans-io-quic-http3/">
+            <div>
+              <h3>Sans-IO QUIC v1, HTTP/3 &amp; Batch UDP Guide</h3>
+              <p>Step-by-step walkthrough for driving <code>QuicConnection</code>, multiplexed streams, <code>H3Connection</code> + QPACK framing, stateless Retry tokens, <code>MemoryLossyTransport</code> testing, and native <code>H3Server</code>/<code>H3Client</code>.</p>
+            </div>
+            <span class="link-card-cta">Read Guide <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>quic &middot; Lin Programming Language</h4>
+          <p>Pure-Lin RFC 9000/9001/9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK transport engine (v0.1.7, Apache-2.0). Zero unsafe, zero FFI, zero external CDNs.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="zh/">简体中文官网</a></li>
+            <li><a href="vs/quiche-quinn-quic-go/">quic vs quiche / quinn / quic-go</a></li>
+            <li><a href="guides/sans-io-quic-http3/">Sans-IO QUIC &amp; HTTP/3 Guide</a></li>
+            <li><a href="llms.txt">llms.txt (AI Index)</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; Pure-Lin Kit</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web Framework</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; Encrypted Archiver</a></li>
+            <li><a href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">TLS &middot; Pure-Lin TLS 1.3</a></li>
+            <li><a href="https://github.com/lin-community/smart-http" target="_blank" rel="noopener noreferrer">smart-http &middot; HTTP Engine</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repositories</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/quic" target="_blank" rel="noopener noreferrer">lin-community/quic</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">lin-community/awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>quic v0.1.7 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span>Self-hosted Inter Variable font &middot; Zero external CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="index.js" defer></script>
+</body>
+</html>

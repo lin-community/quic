@@ -1,0 +1,65 @@
+# quic 0.1.7 — LLM Quick Index (Lin Programming Language, Lin >= 0.22.0)
+
+> Pure-Lin RFC 9000 / 9001 / 9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK transport engine (`lin-community/quic`, Apache-2.0): 0 `unsafe`, 0 non-test FFI, strict Sans-IO core + native batch UDP adapter.
+> Official Docs: https://lin-community.github.io/quic/
+
+## Install (`lin.toml`)
+```toml
+[dependencies]
+"lin-community/quic" = ">=0.1.7"
+```
+
+Transitive pure-Lin dependencies: `lin-community/tls` (`>=0.5.0`), `lin-community/bytes` (`>=0.3.6`).
+
+## Quick Start (Sans-IO Core + HTTP/3)
+```lin
+import quic
+
+let cfg = quic.QuicConfig.DefaultClient("example.local")
+var conn = try quic.QuicConnection.NewClient("127.0.0.1:4433", cfg, 12345u64)
+var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Sans-IO transmit/receive loop:
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// send dgram via your QuicUdpTransport implementation
+	}
+	.None => {}
+}
+// Once established:
+// let req = quic.H3Request.Get("example.local", "/health")
+// let sid = try h3.SendRequest(conn, req)
+```
+
+For native targets (`@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)`), `quic.H3Server.Bind(...)` and `quic.H3Client.Connect(...)` wrap `NativeUdpTransport` (`SendBatch` / `RecvBatch` / `SendToBatch` / `RecvFromBatch` + UDP GSO/GRO probing) over `std.net.UdpSocket`.
+
+## Protocol & API Surface
+- **Sans-IO State Machine & DIP Transports**: `QuicConnection`, `QuicConfig`, `QuicRole`, `QuicConnState`, `OutboundDatagram`, `QuicUdpTransport`, `QuicBatchUdpTransport`, `MemoryLossyTransport`, `NativeUdpTransport`.
+- **RFC 9001 Packet & Header Protection**: QUIC v1 Initial salt (`0x38762cf7...`), `HKDF-Expand-Label` (`client in`, `server in`, `quic key`, `quic iv`, `quic hp`, `quic ku`), `QuicCipherSuite` (`Aes128GcmSha256`, `Aes256GcmSha384`, `ChaCha20Poly1305Sha256`), AES-ECB & ChaCha20 HP masks, X25519 + Ed25519 handshake, constant-time Retry/Ed25519 verification, §5.8 Retry Integrity Tag, volatile secret zeroization on discard/key-update/close, byte-exact Appendix A.1–A.5 vector verification.
+- **RFC 9000 Security, Reset & Version Negotiation**: `<= 3x` anti-amplification budget (`ANTI_AMPLIFICATION_FACTOR = 3`) before validation & after migration, stateless HMAC-SHA256 Retry tokens, §10.3 Stateless Reset (`DeriveStatelessResetToken`, `BuildStatelessResetPacket`, `VerifyStatelessResetPacket`, `QuicConnection.VerifyStatelessReset`), §17.2.1 Version Negotiation (`BuildVersionNegotiationPacket`, `ParseVersionNegotiationPacket`), 0-RTT disabled by default unless `allow0RttReplayGuardInstalled` is explicitly enabled.
+- **RFC 9002 Recovery & Congestion Control**: `LossDetectionState`, `RttEstimator` (`K_INITIAL_RTT_MS = 333`, exponential PTO backoff, `kPacketThreshold = 3`, time threshold `9/8 * max(srtt, latest_rtt)`), `CongestionController` (`NewReno` and `Cubic` + pacing).
+- **Multiplexing & Connection Migration**: `STREAM`, `MAX_DATA`, `MAX_STREAM_DATA`, `MAX_STREAMS`, `RESET_STREAM`, `STOP_SENDING`, `NEW_CONNECTION_ID`, `RETIRE_CONNECTION_ID`, active `PATH_CHALLENGE` / `PATH_RESPONSE` on NAT rebinding.
+- **RFC 9114 HTTP/3 & RFC 9204 QPACK**: `H3Connection`, `H3Settings`, `H3Request`, `H3Response`, `H3Server`, `H3Client`, full 99-entry QPACK static table (O(1) length + first-byte dispatch) + FIFO dynamic table (`QpackDynamicTable`), zero-allocation `*Into` / span codecs (`ParsePacketHeaderBounds`, `UnprotectPacketInto`, `EncodeStreamFrameSlice`, `DecodeFramesSpansInto`, `QpackEncodeHeadersInto`, `QpackDecodeHeadersInto`, `EncodeH3DataInto`, `EncodeH3HeadersInto`, `DecodeH3FrameSpan`).
+
+## Verified Benchmarks (`Lin 0.22.0`, `quic 0.1.7`, `aarch64-macos`)
+Measured with `lin bench --opt speed --time 200ms --samples 5 .`:
+- `BenchQuicVarintEncodeDecode`: `316.8 ns` median (`363.9 ns` mean, `0 B / 0` allocs)
+- `BenchQuic1RttProtectUnprotect1KB`: `8.3 us` median (`8.4 us` mean, `118.1 MB/s`, `2.5 KB / 8`)
+- `BenchQuic1RttProtectUnprotectInto1KB` (zero-alloc): `2.1 us` median (`2.4 us` mean, `459.0 MB/s`, `0 B / 0`)
+- `BenchQuicFrameEncodeDecode`: `3.8 us` median (`4.2 us` mean, `129.9 MB/s`, `930 B / 8`)
+- `BenchQuicFrameEncodeDecodeSpans` (zero-alloc): `484.7 ns` median (`532.9 ns` mean, `1007.4 MB/s`, `0 B / 0`)
+- `BenchQpackEncodeDecodeHeaders`: `3.7 us` median (`5.3 us` mean, `506 B / 6`)
+- `BenchQpackEncodeDecodeHeadersInto`: `1.9 us` median (`1.9 us` mean, `34 B / 2`)
+- `BenchH3FrameEncodeDecode`: `631.9 ns` median (`635.2 ns` mean, `1.51 GB/s`, `1.0 KB / 2`)
+- `BenchH3FrameEncodeDecodeSpan` (zero-alloc): `135.1 ns` median (`135.6 ns` mean, `7.06 GB/s`, `0 B / 0`)
+
+## Cross-Target Verification & Honest Limitations
+- Checked with zero warnings on `native --include-tests`, `x86_64-linux --include-tests`, `x86_64-windows --include-tests`, and `wasm32-wasi --include-tests`.
+- `31/31` tests pass under default, `--opt speed`, and `--race` modes (RFC 9001 A.1–A.5 golden vectors, fault injection, volatile zeroization, concurrent UDP loopback `--race`, 15% loss/reorder, NAT-rebinding migration).
+- Honest limits: External interoperability testing against `curl` / `quic-go` and 24-hour `x86_64-linux` production soak testing have not yet been run.
+
+## Lin Syntax Anti-Hallucination Rules
+- Functions use `fun` (not `fn`); methods/traits use `def T { ... }` / `def T: Trait { ... }` (not `impl`).
+- Fallible returns use `T ! E`, `.Ok(v)` / `.Err(e)`, and prefix `try expr` (not postfix `?`).
+- Inline struct fields use `;` or newlines: `QuicConfig{ serverName: "example.local"; requireRetry: true }`.
+- Loops use `for cond { ... }` (no `while` keyword).

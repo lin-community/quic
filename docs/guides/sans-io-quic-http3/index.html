@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Sans-IO QUIC v1, HTTP/3 &amp; Batch UDP Guide · quic 0.1.7 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide to quic 0.1.7 for the Lin Programming Language (Lin Lang): Sans-IO QUIC v1 handshakes, multiplexed streams, HTTP/3 + QPACK framing, Retry anti-amplification tokens, MemoryLossyTransport testing, and native batch UDP H3Server/H3Client.">
+  <link rel="canonical" href="https://lin-community.github.io/quic/guides/sans-io-quic-http3/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/quic/guides/sans-io-quic-http3/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/quic/guides/sans-io-quic-http3/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="quic · Lin Programming Language">
+  <meta property="og:title" content="Sans-IO QUIC v1, HTTP/3 &amp; Batch UDP Guide — quic 0.1.7">
+  <meta property="og:description" content="Drive QuicConnection, multiplexed streams, H3Connection + QPACK, stateless Retry tokens, and native batch UDP H3Server/H3Client in pure Lin.">
+  <meta property="og:url" content="https://lin-community.github.io/quic/guides/sans-io-quic-http3/">
+  <meta property="og:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Sans-IO QUIC v1, HTTP/3 &amp; Batch UDP Guide · Lin Programming Language">
+  <meta name="twitter:description" content="Practical walkthrough of quic 0.1.7 Sans-IO QUIC v1 handshakes, HTTP/3 + QPACK, Retry tokens, and batch UDP in Lin.">
+  <meta name="twitter:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Sans-IO QUIC v1, HTTP/3 & Batch UDP Guide — quic 0.1.7",
+    "description": "Hands-on guide for Sans-IO QUIC v1 handshakes, multiplexed streams, HTTP/3 + QPACK framing, Retry tokens, and batch UDP integration in the Lin Programming Language.",
+    "url": "https://lin-community.github.io/quic/guides/sans-io-quic-http3/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "quic",
+      "softwareVersion": "0.1.7",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/quic",
+      "url": "https://lin-community.github.io/quic/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/quic.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/quic.svg" width="30" height="30" alt="">
+        <span class="brand-word">quic</span>
+        <span class="brand-ver">v0.1.7</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/quiche-quinn-quic-go/">vs quiche/quinn</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">quic</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>Sans-IO QUIC v1, HTTP/3 &amp; Batch UDP Integration Guide</h1>
+        <p class="subpage-lead">
+          Learn how to drive <strong>quic 0.1.7</strong> in the <strong>Lin Programming Language</strong> from the strict Sans-IO core up to multiplexed streams, RFC 9114 HTTP/3 + RFC 9204 QPACK framing, stateless Retry anti-amplification, and native batch UDP listeners.
+        </p>
+
+        <h2>1. Add quic to lin.toml</h2>
+        <p>Requires <strong>Lin &ge; 0.22.0</strong>. Transitive dependencies (<code>lin-community/tls &gt;=0.5.0</code> and <code>lin-community/bytes &gt;=0.3.6</code>) are pure Lin with zero C/FFI toolchains:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>lin.toml</span>
+            <button class="code-copy" type="button" data-copy="[dependencies]
+&quot;lin-community/quic&quot; = &quot;>=0.1.7&quot;"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>[dependencies]
+"lin-community/quic" = ">=0.1.7"</code></pre>
+        </div>
+
+        <h2>2. Drive a Strict Sans-IO QUIC v1 Handshake</h2>
+        <p><code>QuicConnection</code> never opens sockets on its own. Instead, your transport loop feeds inbound UDP datagrams into <code>OnDatagramReceived(pkt, peerAddr, nowMs)</code> and drains outbound datagrams via <code>PollTransmit(nowMs)</code>. This runs identically on native servers and <code>wasm32-wasi</code>:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Sans-IO Client Setup &amp; Transmit Loop</span>
+            <button class="code-copy" type="button" data-copy="import quic
+
+var cfg = quic.QuicConfig.DefaultClient(&quot;example.local&quot;)
+cfg.congestionAlgorithm = .Cubic
+var conn = try quic.QuicConnection.NewClient(&quot;127.0.0.1:4433&quot;, cfg, 12345u64)
+
+// Drain Initial / Handshake / 1-RTT packets into your QuicUdpTransport:
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// send dgram.bytes to dgram.peerAddr
+	}
+	.None => {}
+}"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>import quic
+
+var cfg = quic.QuicConfig.DefaultClient("example.local")
+cfg.congestionAlgorithm = .Cubic
+var conn = try quic.QuicConnection.NewClient("127.0.0.1:4433", cfg, 12345u64)
+
+// Drain Initial / Handshake / 1-RTT packets into your QuicUdpTransport:
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// send dgram.bytes to dgram.peerAddr
+	}
+	.None => {}
+}</code></pre>
+        </div>
+
+        <h2>3. Multiplexed Streams &amp; HTTP/3 + QPACK Framing</h2>
+        <p>Once <code>conn.IsEstablished()</code> returns <code>true</code>, you can either open raw bidirectional/unidirectional QUIC streams with <code>conn.OpenStream(true)</code> + <code>conn.StreamWrite(...)</code> or layer RFC 9114 HTTP/3 + RFC 9204 QPACK directly on top via <code>H3Connection</code>:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>HTTP/3 Control Stream + Request Framing</span>
+            <button class="code-copy" type="button" data-copy="var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Open HTTP/3 unidirectional Control Stream (0x00) and send SETTINGS:
+let ctrlSid = try h3.SendControlSettings(var conn)
+
+// Send an HTTP/3 GET request (encodes pseudo-headers via 99-entry QPACK static table):
+let req = quic.H3Request.Get(&quot;example.local&quot;, &quot;/health&quot;)
+let reqSid = try h3.SendRequest(var conn, req)
+
+// Or construct JSON / text responses on the server side:
+let resp = quic.H3Response.Json(200, &quot;{\&quot;status\&quot;:\&quot;ok\&quot;}&quot;)"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Open HTTP/3 unidirectional Control Stream (0x00) and send SETTINGS:
+let ctrlSid = try h3.SendControlSettings(var conn)
+
+// Send an HTTP/3 GET request (encodes pseudo-headers via 99-entry QPACK static table):
+let req = quic.H3Request.Get("example.local", "/health")
+let reqSid = try h3.SendRequest(var conn, req)
+
+// Or construct JSON / text responses on the server side:
+let resp = quic.H3Response.Json(200, "{\"status\":\"ok\"}")</code></pre>
+        </div>
+
+        <h2>4. Anti-Amplification Retry Tokens &amp; Security Controls</h2>
+        <p>On public-facing servers, enable stateless HMAC-SHA256 Retry tokens so spoofed source addresses cannot trigger amplification or state exhaustion. <code>quic</code> enforces the RFC 9000 &sect;8.1 <code>&lt;= 3x</code> budget automatically before address validation and after peer migration, seals the RFC 9001 &sect;5.8 Retry Integrity Tag, and rejects 0-RTT unless <code>allow0RttReplayGuardInstalled = true</code>:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Server Config with Stateless Retry &amp; Validation</span>
+            <button class="code-copy" type="button" data-copy="var srvCfg = quic.QuicConfig.DefaultServer(ed25519Seed, retrySecret)
+srvCfg.requireRetry = true
+srvCfg.retryTokenTtlMs = 30_000
+try srvCfg.Validate()
+
+// Stateless Reset &amp; Version Negotiation helpers (RFC 9000 §10.3 &amp; §17.2.1):
+// let token = quic.DeriveStatelessResetToken(retrySecret, dcid)
+// let vnPkt = try quic.BuildVersionNegotiationPacket(dcid, scid, [quic.QUIC_VERSION_1])"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>var srvCfg = quic.QuicConfig.DefaultServer(ed25519Seed, retrySecret)
+srvCfg.requireRetry = true
+srvCfg.retryTokenTtlMs = 30_000
+try srvCfg.Validate()
+
+// Stateless Reset &amp; Version Negotiation helpers (RFC 9000 §10.3 &amp; §17.2.1):
+// let token = quic.DeriveStatelessResetToken(retrySecret, dcid)
+// let vnPkt = try quic.BuildVersionNegotiationPacket(dcid, scid, [quic.QUIC_VERSION_1])</code></pre>
+        </div>
+
+        <h2>5. Deterministic Loss, Reorder &amp; NAT Rebinding Tests</h2>
+        <p>Use the built-in <code>MemoryLossyTransport</code> simulator to test 15% packet loss, packet reordering, and client NAT port rebinding without touching OS sockets:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Deterministic In-Memory Lossy Transport</span>
+            <button class="code-copy" type="button" data-copy="var clientNet = quic.MemoryLossyTransport.New(&quot;127.0.0.1:50001&quot;, 150, 4, 42u64)
+var serverNet = quic.MemoryLossyTransport.New(&quot;127.0.0.1:4433&quot;, 150, 4, 99u64)
+
+// Flush outbound datagrams through deterministic 15% loss &amp; every-4th reorder:
+clientNet.FlushToPeer(var serverNet)
+
+// Simulate NAT rebinding mid-connection (triggers PATH_CHALLENGE / PATH_RESPONSE):
+clientNet.RebindLocalAddr(&quot;127.0.0.1:50002&quot;)"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>var clientNet = quic.MemoryLossyTransport.New("127.0.0.1:50001", 150, 4, 42u64)
+var serverNet = quic.MemoryLossyTransport.New("127.0.0.1:4433", 150, 4, 99u64)
+
+// Flush outbound datagrams through deterministic 15% loss &amp; every-4th reorder:
+clientNet.FlushToPeer(var serverNet)
+
+// Simulate NAT rebinding mid-connection (triggers PATH_CHALLENGE / PATH_RESPONSE):
+clientNet.RebindLocalAddr("127.0.0.1:50002")</code></pre>
+        </div>
+
+        <h2>6. Native Batch UDP Integration (H3Server &amp; H3Client)</h2>
+        <p>On platforms satisfying <code>BuildTarget.HAS_NET &amp;&amp; BuildTarget.HAS_THREADS</code>, <code>H3Server</code> and <code>H3Client</code> wrap <code>NativeUdpTransport</code> over <code>std.net.UdpSocket</code> with batch datagram I/O (<code>SendBatch</code> / <code>RecvBatch</code> / <code>SendToBatch</code> / <code>RecvFromBatch</code>) and UDP GSO/GRO capability probing, zeroizing all connection secrets on shutdown:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Live Native HTTP/3 Server &amp; Client</span>
+            <button class="code-copy" type="button" data-copy="let srv = try quic.H3Server.Bind(&quot;127.0.0.1:0&quot;, srvCfg, fun(req: quic.H3Request) -> quic.H3Response {
+	quic.H3Response.Text(200, &quot;hello from &quot; + req.path)
+})
+srv.StartBackground()
+defer { srv.Shutdown() }
+
+let addr = &quot;127.0.0.1:&quot; + srv.Port().ToString()
+var client = try quic.H3Client.Connect(addr, clientCfg)"><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>let srv = try quic.H3Server.Bind("127.0.0.1:0", srvCfg, fun(req: quic.H3Request) -> quic.H3Response {
+	quic.H3Response.Text(200, "hello from " + req.path)
+})
+srv.StartBackground()
+defer { srv.Shutdown() }
+
+let addr = "127.0.0.1:" + srv.Port().ToString()
+var client = try quic.H3Client.Connect(addr, clientCfg)</code></pre>
+        </div>
+
+        <h2>7. Verification Gate Commands</h2>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Multi-Target &amp; Race Verification</span>
+            <button class="code-copy" type="button" data-copy="lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --target x86_64-linux --deny-warnings --include-tests .
+lin check --target x86_64-windows --deny-warnings --include-tests .
+lin check --target wasm32-wasi --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race ."><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code>lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --target x86_64-linux --deny-warnings --include-tests .
+lin check --target x86_64-windows --deny-warnings --include-tests .
+lin check --target wasm32-wasi --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .</code></pre>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>quic v0.1.7 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../vs/quiche-quinn-quic-go/">Comparison</a> &middot; <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

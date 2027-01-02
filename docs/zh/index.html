@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>quic 0.1.7 · 面向 Lin 编程语言的纯 Lin QUIC v1 与 HTTP/3 传输引擎</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Programming Language / Lin Lang）的纯 Lin（0 unsafe、0 非测试 FFI）RFC 9000/9001/9002 QUIC v1、RFC 9114 HTTP/3 与 RFC 9204 QPACK 传输引擎：严格 Sans-IO 状态机、包头保护、易失密钥清零、3x 防放大 Retry、连接迁移与原生批量 UDP。">
+  <link rel="canonical" href="https://lin-community.github.io/quic/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/quic/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/quic/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/quic/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="quic · Lin 编程语言">
+  <meta property="og:title" content="quic 0.1.7 · 面向 Lin 编程语言的纯 Lin QUIC v1 与 HTTP/3 引擎">
+  <meta property="og:description" content="严格 Sans-IO RFC 9000/9001/9002 QUIC v1、RFC 9114 HTTP/3 与 RFC 9204 QPACK 引擎：459 MB/s 零分配 1-RTT AEAD、7.06 GB/s HTTP/3 帧解码与批量原生 UDP。">
+  <meta property="og:url" content="https://lin-community.github.io/quic/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="quic 0.1.7 · 面向 Lin 编程语言的纯 Lin QUIC v1 与 HTTP/3 传输引擎">
+  <meta name="twitter:description" content="0 unsafe、0 FFI 纯 Lin Sans-IO QUIC v1 / HTTP/3 / QPACK 传输引擎，支持 RFC 9001 A.1-A.5 黄金向量与批量 UDP。">
+  <meta name="twitter:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "quic",
+    "alternateName": "quic for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "NetworkingApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.7",
+    "codeRepository": "https://github.com/lin-community/quic",
+    "url": "https://lin-community.github.io/quic/zh/",
+    "description": "面向 Lin 编程语言的纯 Lin RFC 9000/9001/9002 QUIC v1、RFC 9114 HTTP/3 与 RFC 9204 QPACK 传输引擎，提供严格 Sans-IO 状态机、包头保护、防放大 Retry、连接迁移与原生批量 UDP 适配器。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/quic.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18-3-3.5-3-14.5 0-18Z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#inspector">跳至数据包检查器</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/quic.svg" width="30" height="30" alt="">
+        <span class="brand-word">quic</span>
+        <span class="brand-ver">v0.1.7</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#inspector">协议检查器</a>
+        <a href="#rfcs">RFC 矩阵</a>
+        <a href="#capabilities">核心能力</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/quiche-quinn-quic-go/">对比评测</a>
+        <a href="../guides/sans-io-quic-http3/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/quic" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.7 &middot; 0 unsafe &middot; 0 FFI &middot; 严格 Sans-IO</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">纯 Lin QUIC v1 与 HTTP/3 传输引擎。</h1>
+          <p class="hero-lead">
+            <strong>quic</strong> 是面向 <strong>Lin 编程语言（Lin Programming Language）</strong>的 RFC 9000 / 9001 / 9002 QUIC v1、RFC 9114 HTTP/3 与 RFC 9204 QPACK 传输引擎：严格 Sans-IO 状态机与套接字解耦，通过 RFC 9001 Appendix A.1&ndash;A.5 逐字节黄金向量验证，内置易失密钥清零、<code>&lt;= 3x</code> 防放大 Retry、连接迁移与原生批量 UDP。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#inspector">
+              <svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg>
+              <span>交互式数据包检查器</span>
+            </a>
+            <a class="btn secondary" href="../guides/sans-io-quic-http3/">
+              <span>Sans-IO HTTP/3 指南</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/quic">
+              <span>lin add lin-community/quic</span>
+              <span class="copied-tag" data-copy-label>复制</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">459.0 MB/s</div>
+              <div class="kpi-lbl">1-RTT 零分配加解密</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">1007.4 MB/s</div>
+              <div class="kpi-lbl">零分配 QUIC 帧编解码</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">7.06 GB/s</div>
+              <div class="kpi-lbl">零分配 H3 帧解码 (135 ns)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">31 / 31</div>
+              <div class="kpi-lbl">测试通过 &middot; 4 目标平台</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>Sans-IO QUIC v1 + HTTP/3 快速上手</span>
+            <button class="code-copy" type="button" data-copy="import quic
+
+let cfg = quic.QuicConfig.DefaultClient(&quot;example.local&quot;)
+var conn = try quic.QuicConnection.NewClient(&quot;127.0.0.1:4433&quot;, cfg, 12345u64)
+var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Sans-IO 收发循环：
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// 通过你的 QuicUdpTransport 实现发送 dgram
+	}
+	.None => {}
+}
+// 握手建立后：
+// let req = quic.H3Request.Get(&quot;example.local&quot;, &quot;/health&quot;)
+// let sid = try h3.SendRequest(conn, req)">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>复制</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import quic
+
+let cfg = quic.QuicConfig.DefaultClient("example.local")
+var conn = try quic.QuicConnection.NewClient("127.0.0.1:4433", cfg, 12345u64)
+var h3 = quic.H3Connection.New(quic.H3Settings.Default())
+
+// Sans-IO 收发循环：
+match try conn.PollTransmit(0) {
+	.Some(dgram) => {
+		// 通过你的 QuicUdpTransport 实现发送 dgram
+	}
+	.None => {}
+}
+// 握手建立后：
+// let req = quic.H3Request.Get("example.local", "/health")
+// let sid = try h3.SendRequest(conn, req)</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="inspector" aria-labelledby="inspTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式协议实证</div>
+          <h2 id="inspTitle">QUIC v1 / HTTP/3 数据包与丢包恢复帧检查器</h2>
+          <p>切换数据包编号空间、应用层封装模式与 RFC 9002 丢包/拥塞预设，实时查看包头与 AEAD 标签开销、状态机流程、实测基准数据及可直接复制的 Lin <code>quic</code> 代码。</p>
+        </div>
+
+        <div class="inspector-grid">
+          <div class="panel">
+            <div class="ctrl-block">
+              <h3>1. 数据包空间（RFC 9000 / 9001）</h3>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-group="space" data-value="initial">Initial</button>
+                <button class="seg-btn" type="button" data-group="space" data-value="handshake">Handshake</button>
+                <button class="seg-btn active" type="button" data-group="space" data-value="1rtt">1-RTT</button>
+                <button class="seg-btn" type="button" data-group="space" data-value="retry">Retry</button>
+              </div>
+            </div>
+
+            <div class="ctrl-block">
+              <h3>2. 应用承载层</h3>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="layer" data-value="h3">HTTP/3 + QPACK</button>
+                <button class="seg-btn" type="button" data-group="layer" data-value="raw">原生 QUIC 流</button>
+              </div>
+            </div>
+
+            <div class="ctrl-block">
+              <h3>3. 丢包恢复与拥塞控制预设（RFC 9002）</h3>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="loss" data-value="cubic0">Cubic &middot; 0% 丢包</button>
+                <button class="seg-btn" type="button" data-group="loss" data-value="cubic15">Cubic &middot; 15% 丢包/乱序</button>
+                <button class="seg-btn" type="button" data-group="loss" data-value="newreno_nat">NewReno &middot; NAT 迁移</button>
+              </div>
+            </div>
+
+            <div class="wire-box">
+              <div class="wire-title">
+                <span id="quicWireMeta">短包头 &middot; 1-RTT</span>
+              </div>
+              <div class="wire-bar" id="quicWireBar" aria-live="polite"></div>
+              <div class="metric-row" id="quicMetrics"></div>
+              <div class="flow-steps" id="quicFlow"></div>
+            </div>
+
+            <div class="posture-badges" id="quicBadges"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>生成的 Lin quic 配置与 Sans-IO 循环</span>
+              <button class="code-copy" id="copyQuicCode" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>复制代码</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="quicCodeOut"></code></pre>
+            <div class="code-head">
+              <span>Lin 0.22.0 实测基准（aarch64-macos, --opt speed）</span>
+            </div>
+            <pre class="code-pre"><code id="quicBenchOut"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="rfcs" aria-labelledby="rfcTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">协议标准覆盖</div>
+          <h2 id="rfcTitle">RFC 规范与公开 API 矩阵</h2>
+          <p>纯 Lin 实现（仅依赖 <code>lin-community/tls &gt;=0.5.0</code> 与 <code>lin-community/bytes &gt;=0.3.6</code>），零 <code>unsafe</code>、零非测试 FFI。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>标准规范</th>
+                <th>实现范围</th>
+                <th>核心公开 API</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>RFC 9000</strong><br>QUIC v1 传输</td>
+                <td>长/短包头、变长整数、多路复用流、连接/流级流控（<code>MAX_DATA</code>、<code>MAX_STREAM_DATA</code>、<code>MAX_STREAMS</code>、<code>RESET_STREAM</code>、<code>STOP_SENDING</code>）、验证前与迁移后 <code>&lt;= 3x</code> 防放大、§10.3 无状态重置、§17.2.1 版本协商、CID 池与 <code>PATH_CHALLENGE</code>/<code>PATH_RESPONSE</code> 迁移。</td>
+                <td><code>QuicConnection</code>、<code>QuicConfig</code>、<code>DeriveStatelessResetToken</code>、<code>BuildStatelessResetPacket</code>、<code>VerifyStatelessResetPacket</code>、<code>BuildVersionNegotiationPacket</code>、<code>ParseVersionNegotiationPacket</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9001</strong><br>TLS 与数据包保护</td>
+                <td>QUIC v1 Initial salt（<code>0x38762cf7...</code>）、<code>HKDF-Expand-Label</code>（<code>client in</code>、<code>server in</code>、<code>quic key</code>、<code>quic iv</code>、<code>quic hp</code>、<code>quic ku</code>）、AES-128/256-GCM + AES-ECB 掩码、ChaCha20-Poly1305 + ChaCha20 掩码、X25519 + Ed25519 握手、§5.8 Retry Integrity Tag、易失密钥清零与 Appendix A.1&ndash;A.5 黄金向量。</td>
+                <td><code>QuicCipherSuite</code>、<code>QuicPacketKeys</code>、<code>DerivePacketKeys</code>、<code>ParsePacketHeaderBounds</code>、<code>UnprotectPacketInto</code>、<code>QuicV1InitialSalt</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9002</strong><br>丢包恢复与拥塞控制</td>
+                <td>RTT/RTTVar 估算、指数 PTO 退避、包阈值（<code>3</code>）与时间阈值（<code>9/8 * max(srtt, latest_rtt)</code>）快速重传、选择性 ACK 区间跟踪，以及带 pacing 的 NewReno / Cubic 拥塞窗口。</td>
+                <td><code>LossDetectionState</code>、<code>RttEstimator</code>、<code>CongestionController</code>、<code>CongestionAlgorithm</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9114</strong><br>HTTP/3</td>
+                <td>单向控制流（<code>SETTINGS</code> / <code>GOAWAY</code>）、双向 <code>HEADERS</code> / <code>DATA</code> 帧、零分配 span 编解码，以及原生批量 UDP <code>H3Server</code> / <code>H3Client</code>。</td>
+                <td><code>H3Connection</code>、<code>H3Settings</code>、<code>H3Request</code>、<code>H3Response</code>、<code>EncodeH3DataInto</code>、<code>EncodeH3HeadersInto</code>、<code>DecodeH3FrameSpan</code>、<code>H3Server</code>、<code>H3Client</code></td>
+              </tr>
+              <tr>
+                <td><strong>RFC 9204</strong><br>QPACK 头部压缩</td>
+                <td>完整 99 项 QPACK 静态表（O(1) 长度 + 首字节分派）、FIFO 动态表，以及低分配 <code>*Into</code> 头部编解码接口。</td>
+                <td><code>QpackDynamicTable</code>、<code>QpackEncodeHeadersInto</code>、<code>QpackDecodeHeadersInto</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="capabilities" aria-labelledby="capTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">系统架构</div>
+          <h2 id="capTitle">六大核心工程支柱</h2>
+          <p>热路径编解码、加密变换与状态机全部与操作系统套接字解耦，既能在确定性丢包仿真中零抖动验证，也能在原生平台接入批量 UDP 收发。</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>严格 Sans-IO 核心</h3>
+            <p>通过 <code>QuicUdpTransport</code> / <code>QuicBatchUdpTransport</code> DIP Trait 解耦 I/O；在 <code>native</code>、<code>x86_64-linux</code>、<code>x86_64-windows</code> 与 <code>wasm32-wasi</code> 上均可零警告通过检查。</p>
+            <div class="card-meta">src/conn_*.lin &middot; src/transport.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></div>
+            <h3>黄金向量与易失清零</h3>
+            <p>通过 RFC 9001 Appendix A.1&ndash;A.5 逐字节验证，恒定时间校验 Retry 与 Ed25519 签名，并在丢弃阶段密钥、Key Update 或关闭连接时执行易失内存清零。</p>
+            <div class="card-meta">src/crypto.lin &middot; src/crypto_hp.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>防放大与反重放守卫</h3>
+            <p>严格执行 <code>&lt;= 3x</code> 验证前/迁移后防放大配额、无状态 HMAC-SHA256 Retry 令牌与恒定时间无状态重置；0-RTT 默认关闭，除非显式安装防重放守卫。</p>
+            <div class="card-meta">src/packet_special.lin &middot; RFC 9000</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg></div>
+            <h3>RFC 9002 恢复与 Pacing</h3>
+            <p>独立三包号空间、包阈值 <code>3</code> 与时间阈值快速重传、指数 PTO 退避，并内置带 pacing 的 <code>NewReno</code> 与 <code>Cubic</code> 拥塞控制策略。</p>
+            <div class="card-meta">src/recovery.lin &middot; src/congestion.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>零分配 Span 热路径</h3>
+            <p>提供 <code>UnprotectPacketInto</code>、<code>DecodeFramesSpansInto</code>、<code>EncodeStreamFrameSlice</code>、<code>DecodeH3FrameSpan</code> 等 <code>*Into</code> / span 接口，实现 <code>0 B / 0</code> 堆分配。</p>
+            <div class="card-meta">src/frame_span.lin &middot; src/http3_frame.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg></div>
+            <h3>原生批量 UDP 与迁移</h3>
+            <p>在 <code>@file:When(BuildTarget.HAS_NET &amp;&amp; BuildTarget.HAS_THREADS)</code> 下通过 <code>NativeUdpTransport</code> 对接 <code>std.net.UdpSocket</code> 批量收发与 GSO/GRO 探测，驱动 <code>H3Server</code> / <code>H3Client</code>。</p>
+            <div class="card-meta">src/udp_transport.lin &middot; HAS_NET &amp;&amp; HAS_THREADS</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Lin 0.22.0 实测证据</div>
+          <h2 id="benchTitle">微基准测试与跨目标验证</h2>
+          <p>在 <code>aarch64-macos</code>（<code>Lin 0.22.0</code>，<code>quic 0.1.7</code>）下使用 <code>lin bench --opt speed --time 200ms --samples 5 .</code> 实测。全部 4 个目标零警告通过，<code>31/31</code> 测试在默认、<code>--opt speed</code> 与 <code>--race</code> 模式下全部通过。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准项</th>
+                <th>中位数</th>
+                <th>均值</th>
+                <th>吞吐</th>
+                <th>分配</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchQuicVarintEncodeDecode</code></td>
+                <td><strong>316.8 ns</strong></td>
+                <td>363.9 ns</td>
+                <td>-</td>
+                <td>0 B / 0</td>
+              </tr>
+              <tr>
+                <td><code>BenchQuic1RttProtectUnprotect1KB</code></td>
+                <td>8.3 &mu;s</td>
+                <td>8.4 &mu;s</td>
+                <td>118.1 MB/s</td>
+                <td>2.5 KB / 8</td>
+              </tr>
+              <tr>
+                <td><code>BenchQuic1RttProtectUnprotectInto1KB</code>（零分配）</td>
+                <td><strong>2.1 &mu;s</strong></td>
+                <td>2.4 &mu;s</td>
+                <td><strong>459.0 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchQuicFrameEncodeDecode</code></td>
+                <td>3.8 &mu;s</td>
+                <td>4.2 &mu;s</td>
+                <td>129.9 MB/s</td>
+                <td>930 B / 8</td>
+              </tr>
+              <tr>
+                <td><code>BenchQuicFrameEncodeDecodeSpans</code>（零分配）</td>
+                <td><strong>484.7 ns</strong></td>
+                <td>532.9 ns</td>
+                <td><strong>1007.4 MB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchQpackEncodeDecodeHeaders</code></td>
+                <td>3.7 &mu;s</td>
+                <td>5.3 &mu;s</td>
+                <td>-</td>
+                <td>506 B / 6</td>
+              </tr>
+              <tr>
+                <td><code>BenchQpackEncodeDecodeHeadersInto</code></td>
+                <td><strong>1.9 &mu;s</strong></td>
+                <td>1.9 &mu;s</td>
+                <td>-</td>
+                <td><strong>34 B / 2</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchH3FrameEncodeDecode</code></td>
+                <td>631.9 ns</td>
+                <td>635.2 ns</td>
+                <td>1.51 GB/s</td>
+                <td>1.0 KB / 2</td>
+              </tr>
+              <tr>
+                <td><code>BenchH3FrameEncodeDecodeSpan</code>（零分配）</td>
+                <td><strong>135.1 ns</strong></td>
+                <td>135.6 ns</td>
+                <td><strong>7.06 GB/s</strong></td>
+                <td><strong>0 B / 0</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>当前边界与诚实说明：</strong> 全部 <code>31/31</code> 单元测试、RFC 9001 Appendix A.1&ndash;A.5 黄金向量、安全与故障注入套件、易失密钥清零、并发 UDP 回环 <code>--race</code> 压测、模拟 15% 丢包/乱序及 NAT 重绑定迁移测试均已通过；与外部 <code>curl</code> / <code>quic-go</code> 的互通测试以及 24 小时 <code>x86_64-linux</code> 生产长稳压测尚未开展。
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">延伸阅读</div>
+          <h2 id="deepTitle">生态对比评测与实战指南</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="../vs/quiche-quinn-quic-go/">
+            <div>
+              <h3>quic (Lin) 对比 quiche / quinn / quic-go</h3>
+              <p>从纯 Lin 零 FFI Sans-IO 架构、RFC 9000/9001/9114 协议覆盖、零分配 span 编解码与当前互通成熟度四个维度进行客观对比。</p>
+            </div>
+            <span class="link-card-cta">阅读对比评测 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="../guides/sans-io-quic-http3/">
+            <div>
+              <h3>Sans-IO QUIC v1、HTTP/3 与批量 UDP 实战指南</h3>
+              <p>手把手演示 <code>QuicConnection</code> 握手、多路复用流、<code>H3Connection</code> + QPACK 封帧、无状态 Retry 令牌与原生批量 UDP 集成。</p>
+            </div>
+            <span class="link-card-cta">阅读实战指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>quic &middot; Lin 编程语言</h4>
+          <p>纯 Lin RFC 9000/9001/9002 QUIC v1、RFC 9114 HTTP/3 与 RFC 9204 QPACK 传输引擎（v0.1.7，Apache-2.0）。零 unsafe、零 FFI、零外部 CDN。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档入口</h4>
+          <ul>
+            <li><a href="../">English Docs</a></li>
+            <li><a href="../vs/quiche-quinn-quic-go/">quic vs quiche / quinn / quic-go</a></li>
+            <li><a href="../guides/sans-io-quic-http3/">Sans-IO QUIC 与 HTTP/3 指南</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 索引）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; 纯 Lin 开发套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; 加密归档工具</a></li>
+            <li><a href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">TLS &middot; 纯 Lin TLS 1.3</a></li>
+            <li><a href="https://github.com/lin-community/smart-http" target="_blank" rel="noopener noreferrer">smart-http &middot; HTTP 引擎</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>源码仓库</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/quic" target="_blank" rel="noopener noreferrer">lin-community/quic</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">lin-community/awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>quic v0.1.7 &middot; Apache-2.0 许可证 &middot; Lin Programming Language</span>
+        <span>自托管 Inter Variable 字体 &middot; 零外部 CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

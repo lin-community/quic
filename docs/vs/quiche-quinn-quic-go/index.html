@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>quic (Lin) vs Cloudflare quiche, Rust quinn &amp; Go quic-go · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of quic 0.1.7 for the Lin Programming Language (Lin Lang) against Cloudflare quiche, Rust quinn, and Go quic-go across zero-FFI pure-Lin Sans-IO core, RFC 9000/9001/9114 coverage, benchmarks, and interoperability maturity.">
+  <link rel="canonical" href="https://lin-community.github.io/quic/vs/quiche-quinn-quic-go/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/quic/vs/quiche-quinn-quic-go/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/quic/vs/quiche-quinn-quic-go/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="quic · Lin Programming Language">
+  <meta property="og:title" content="quic (Lin) vs quiche, quinn &amp; quic-go — Pure-Lin QUIC v1 &amp; HTTP/3">
+  <meta property="og:description" content="Compare quic 0.1.7 for Lin Lang against Cloudflare quiche, Rust quinn, and Go quic-go on Sans-IO design, zero-FFI crypto, benchmarks, and honest tradeoffs.">
+  <meta property="og:url" content="https://lin-community.github.io/quic/vs/quiche-quinn-quic-go/">
+  <meta property="og:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="quic (Lin) vs quiche, quinn &amp; quic-go · Lin Programming Language">
+  <meta name="twitter:description" content="Honest engineering comparison of pure-Lin quic 0.1.7 vs quiche, quinn, and quic-go.">
+  <meta name="twitter:image" content="https://lin-community.github.io/quic/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "quic (Lin) vs Cloudflare quiche, Rust quinn & Go quic-go",
+    "description": "Honest technical comparison of quic 0.1.7 for the Lin Programming Language against Cloudflare quiche, Rust quinn, and Go quic-go.",
+    "url": "https://lin-community.github.io/quic/vs/quiche-quinn-quic-go/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "quic",
+      "softwareVersion": "0.1.7",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/quic",
+      "url": "https://lin-community.github.io/quic/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/quic.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/quic.svg" width="30" height="30" alt="">
+        <span class="brand-word">quic</span>
+        <span class="brand-ver">v0.1.7</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/sans-io-quic-http3/">Sans-IO Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">quic</a>
+          <span>/</span>
+          <span>Comparison</span>
+        </div>
+
+        <h1>quic (Lin) vs Cloudflare quiche, Rust quinn &amp; Go quic-go</h1>
+        <p class="subpage-lead">
+          <strong>quic 0.1.7</strong> is a pure-<strong>Lin Programming Language</strong> RFC 9000/9001/9002 QUIC v1, RFC 9114 HTTP/3, and RFC 9204 QPACK transport engine (<code>0 unsafe</code>, <code>0</code> non-test FFI). This comparison lays out the real architectural differences and maturity tradeoffs against <strong>Cloudflare quiche</strong>, <strong>Rust quinn</strong>, and <strong>Go quic-go</strong>.
+        </p>
+
+        <h2>Architectural Comparison</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>quic 0.1.7 (Lin Lang)</th>
+                <th>Cloudflare quiche (Rust)</th>
+                <th>quinn (Rust)</th>
+                <th>quic-go (Go)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Language &amp; FFI Surface</strong></td>
+                <td>100% pure Lin (<code>0 unsafe</code>, <code>0</code> non-test FFI); depends only on pure-Lin <code>tls</code> &amp; <code>bytes</code>.</td>
+                <td>Rust with BoringSSL / OpenSSL C/assembly TLS bindings.</td>
+                <td>Rust (<code>quinn-proto</code> + <code>rustls</code> / <code>ring</code> or <code>aws-lc-rs</code>).</td>
+                <td>Pure Go using Go stdlib <code>crypto/tls</code> (with QUIC hooks).</td>
+              </tr>
+              <tr>
+                <td><strong>Sans-IO Boundary</strong></td>
+                <td>Strict Sans-IO core (<code>QuicConnection</code>, <code>H3Connection</code>) decoupled via <code>QuicUdpTransport</code> / <code>QuicBatchUdpTransport</code>; compiles on <code>wasm32-wasi</code>.</td>
+                <td>Strict Sans-IO C/Rust API; caller manages sockets and timers.</td>
+                <td>Split cleanly into Sans-IO <code>quinn-proto</code> and async Tokio <code>quinn</code> wrapper.</td>
+                <td>Socket-integrated Go goroutine architecture (<code>Transport</code> / <code>Conn</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>HTTP/3 &amp; QPACK</strong></td>
+                <td>Built-in RFC 9114 HTTP/3 (Control, <code>HEADERS</code>, <code>DATA</code>) and RFC 9204 QPACK (99-entry O(1) static table + FIFO dynamic table) in the same package.</td>
+                <td>Built-in <code>quiche::h3</code> module including QPACK.</td>
+                <td>Separate community crate (<code>h3</code> + <code>h3-quinn</code>).</td>
+                <td>Built-in <code>http3</code> package layered over <code>quic-go</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Zero-Alloc Hotpath</strong></td>
+                <td>Dedicated <code>*Into</code> / span codecs: <code>459.0 MB/s</code> 1-RTT AEAD (<code>0 B</code>), <code>1007.4 MB/s</code> QUIC frames (<code>0 B</code>), <code>7.06 GB/s</code> H3 frames (<code>0 B</code>).</td>
+                <td>Caller-owned byte slices with BoringSSL hardware-accelerated crypto.</td>
+                <td>Zero-copy <code>bytes::Bytes</code> buffers and <code>quinn-udp</code> GSO/GRO batching.</td>
+                <td>Pooled byte buffers with Go GC and batch UDP (<code>OOB</code>/GSO on Linux).</td>
+              </tr>
+              <tr>
+                <td><strong>Safety &amp; Defense Defaults</strong></td>
+                <td><code>&lt;= 3x</code> anti-amplification, volatile secret zeroization, constant-time Retry/Ed25519/Stateless Reset, 0-RTT disabled unless anti-replay guard is set.</td>
+                <td>Production hardened at Cloudflare edge scale; full RFC + extension suite.</td>
+                <td>Production hardened in Rust async ecosystem; RFC 9000/9001/9002 + datagrams.</td>
+                <td>Production hardened across Caddy, IPFS, and Go networking stacks.</td>
+              </tr>
+              <tr>
+                <td><strong>Interoperability &amp; Soak Status</strong></td>
+                <td><code>31/31</code> tests &amp; RFC 9001 A.1&ndash;A.5 golden vectors pass; external <code>curl</code>/<code>quic-go</code> interop &amp; 24h Linux soak not yet run.</td>
+                <td>Extensive QNS (QUIC Interop Runner) &amp; global edge deployment.</td>
+                <td>Extensive QNS interop &amp; wide Rust production deployment.</td>
+                <td>Extensive QNS interop &amp; wide Go production deployment.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Where quic (Lin) Excels</h2>
+        <ul>
+          <li><strong>Zero C Toolchain &amp; Pure-Lin Portability</strong>: Unlike <code>quiche</code> (which requires BoringSSL/C builds), <code>quic</code> builds anywhere Lin compiles &mdash; passing zero-warning checks on <code>native</code>, <code>x86_64-linux</code>, <code>x86_64-windows</code>, and <code>wasm32-wasi</code> with no C headers or linker surprises.</li>
+          <li><strong>Deterministic Loss &amp; Migration Simulation</strong>: Because <code>QuicConnection</code> never touches OS sockets directly, <code>MemoryLossyTransport</code> lets you deterministically test 15% packet loss, reordering, and NAT rebinding in milliseconds with zero network flakiness.</li>
+          <li><strong>Integrated HTTP/3 + QPACK Zero-Alloc Codecs</strong>: Applications built in Lin (such as edge proxies, gateways, or custom RPC protocols) get RFC 9000/9001/9002 + RFC 9114 + RFC 9204 in one cohesive package with <code>0 B / 0</code> span codecs.</li>
+        </ul>
+
+        <h2>Honest Tradeoffs: When to Pick quiche, quinn, or quic-go Instead</h2>
+        <ul>
+          <li><strong>Public Internet Browser Interop Today</strong>: <code>quiche</code>, <code>quinn</code>, and <code>quic-go</code> have years of continuous QUIC Interop Runner validation against Chrome, Safari, Firefox, and <code>curl</code>. External interop against <code>curl</code> / <code>quic-go</code> has not yet been run for <code>quic 0.1.7</code>.</li>
+          <li><strong>Long-Running Production Soak</strong>: A 24-hour <code>x86_64-linux</code> production soak test has not yet been completed for <code>quic 0.1.7</code>; teams deploying public internet-facing HTTP/3 edge termination today should run an interop + soak qualification phase first or pair with mature edge terminators.</li>
+          <li><strong>Language Ecosystem Fit</strong>: If your service is already written in Rust or Go, <code>quinn</code> / <code>quiche</code> or <code>quic-go</code> remain the natural native choices; <code>quic</code> is built specifically to give Lin Programming Language applications a native, zero-FFI transport stack.</li>
+        </ul>
+
+        <div class="callout">
+          <strong>Next Step:</strong> Ready to integrate <code>quic 0.1.7</code> into a Lin project? Follow the <a href="../../guides/sans-io-quic-http3/" style="text-decoration:underline;font-weight:700;">Sans-IO QUIC v1 &amp; HTTP/3 Guide</a> or inspect the <a href="../../#benchmarks" style="text-decoration:underline;font-weight:700;">Lin 0.22.0 microbenchmarks</a>.
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>quic v0.1.7 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../guides/sans-io-quic-http3/">Guide</a> &middot; <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>
