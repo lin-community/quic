@@ -1,0 +1,215 @@
+//! RFC 9000 §10.3 Stateless Reset and §17.2.1 Version Negotiation codecs and verification helpers.
+
+import std.crypto
+
+/// RFC 9000 §17.2.1 Version Negotiation packet version identifier (`0x00000000`).
+pub const QUIC_VERSION_NEGOTIATION: U32 = 0x00000000u32
+
+/// RFC 9000 §10.3 Stateless Reset Token length in bytes (128 bits = 16 bytes).
+pub const QUIC_STATELESS_RESET_TOKEN_LEN: I64 = 16
+
+/// RFC 9000 §10.3 minimum Stateless Reset packet size (5 bytes header/random + 16-byte token = 21 bytes).
+pub const MIN_STATELESS_RESET_LEN: I64 = 21
+
+/// Maximum supported version entries accepted in a single Version Negotiation packet (anti-DoS bound).
+pub const MAX_VERSION_NEGOTIATION_VERSIONS: I64 = 256
+
+/// Parsed RFC 9000 §17.2.1 Version Negotiation packet.
+pub struct VersionNegotiationPacket {
+	pub dcid: List[U8]
+	pub scid: List[U8]
+	pub supportedVersions: List[U32]
+}
+
+/// Builds an RFC 9000 §17.2.1 Version Negotiation packet.
+/// Rejects empty version lists, CID lengths exceeding 255 bytes, or `0x00000000` in `supportedVersions`.
+pub fun BuildVersionNegotiationPacket(
+	dcid: Slice[U8],
+	scid: Slice[U8],
+	supportedVersions: Slice[U32],
+) -> List[U8] ! QuicError {
+	if dcid.Len() > 255 || scid.Len() > 255 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "version negotiation CID exceeds 255 bytes"))
+	}
+	if supportedVersions.Len() == 0 || supportedVersions.Len() > MAX_VERSION_NEGOTIATION_VERSIONS {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "invalid supported version count"))
+	}
+	var vi: I64 = 0
+	for vi < supportedVersions.Len() {
+		if supportedVersions[vi] == QUIC_VERSION_NEGOTIATION {
+			return .Err(QuicError.New(
+				.ProtocolViolation,
+				ERR_PROTOCOL_VIOLATION,
+				"version 0x00000000 forbidden in Version Negotiation list",
+			))
+		}
+		vi += 1
+	}
+	let out = List[U8].WithCapacity(7 + dcid.Len() + scid.Len() + supportedVersions.Len() * 4)
+	// Long header form bit (0x80) set; remaining 7 bits are unused (set 0x40 by convention).
+	out.Push(0xC0u8)
+	AppendBeU32(out, QUIC_VERSION_NEGOTIATION)
+	out.Push(dcid.Len() as U8)
+	if dcid.Len() > 0 {
+		out.AppendSlice(dcid)
+	}
+	out.Push(scid.Len() as U8)
+	if scid.Len() > 0 {
+		out.AppendSlice(scid)
+	}
+	var i: I64 = 0
+	for i < supportedVersions.Len() {
+		AppendBeU32(out, supportedVersions[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Parses and validates an RFC 9000 §17.2.1 Version Negotiation packet.
+/// Per RFC 9000 §17.2.1, the Fixed Bit (`0x40`) is unused and ignored, CID lengths may be `0..255`,
+/// and the supported versions list must be non-empty, 4-byte aligned, and must not contain `0x00000000`.
+pub fun ParseVersionNegotiationPacket(raw: Slice[U8]) -> VersionNegotiationPacket ! QuicError {
+	let n = raw.Len()
+	if n < 11 {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated Version Negotiation packet"))
+	}
+	if (raw[0] & 0x80u8) == 0u8 {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "Version Negotiation requires Long Header"))
+	}
+	let ver = try ReadBeU32(raw, 1)
+	if ver != QUIC_VERSION_NEGOTIATION {
+		return .Err(QuicError.New(
+			.ProtocolViolation,
+			ERR_PROTOCOL_VIOLATION,
+			"Version Negotiation packet must have version 0x00000000",
+		))
+	}
+	var off: I64 = 5
+	let dcidLen = raw[off] as I64
+	off += 1
+	if off + dcidLen >= n {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated Version Negotiation DCID"))
+	}
+	let dcid = List[U8].WithCapacity(dcidLen)
+	if dcidLen > 0 {
+		dcid.AppendSlice(raw[off..off + dcidLen])
+		off += dcidLen
+	}
+	let scidLen = raw[off] as I64
+	off += 1
+	if off + scidLen > n {
+		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated Version Negotiation SCID"))
+	}
+	let scid = List[U8].WithCapacity(scidLen)
+	if scidLen > 0 {
+		scid.AppendSlice(raw[off..off + scidLen])
+		off += scidLen
+	}
+	let rem = n - off
+	if rem < 4 || rem % 4 != 0 {
+		return .Err(QuicError.New(
+			.FrameEncoding,
+			ERR_FRAME_ENCODING_ERROR,
+			"Version Negotiation supported versions list empty or misaligned",
+		))
+	}
+	let count = rem / 4
+	if count > MAX_VERSION_NEGOTIATION_VERSIONS {
+		return .Err(QuicError.New(
+			.ProtocolViolation,
+			ERR_PROTOCOL_VIOLATION,
+			"Version Negotiation supported versions list exceeds limit",
+		))
+	}
+	let versions = List[U32].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		let v = try ReadBeU32(raw, off + i * 4)
+		if v == QUIC_VERSION_NEGOTIATION {
+			return .Err(QuicError.New(
+				.ProtocolViolation,
+				ERR_PROTOCOL_VIOLATION,
+				"Version Negotiation packet contains reserved version 0x00000000",
+			))
+		}
+		versions.Push(v)
+		i += 1
+	}
+	.Ok(VersionNegotiationPacket{ dcid: dcid; scid: scid; supportedVersions: versions })
+}
+
+/// Derives an RFC 9000 §10.3.2 16-byte Stateless Reset Token via `HMAC-SHA256(staticSecret, cid)[0..16]`.
+pub fun DeriveStatelessResetToken(staticSecret: Slice[U8], cid: Slice[U8]) -> Array[U8, 16] ! QuicError {
+	if staticSecret.Len() == 0 {
+		return .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "stateless reset static secret must be non-empty"))
+	}
+	if cid.Len() == 0 || cid.Len() > MAX_CID_LEN {
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "stateless reset CID length must be 1..20"))
+	}
+	let mac = crypto.HmacSha256(staticSecret, cid)
+	var tok: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < QUIC_STATELESS_RESET_TOKEN_LEN {
+		tok[i] = mac[i]
+		i += 1
+	}
+	.Ok(tok)
+}
+
+/// Builds an RFC 9000 §10.3 Stateless Reset packet from `unpredictable` prefix (`>= 5` bytes) and 16-byte `token`.
+/// Forces the top two header bits to `0b01` (Short Header form = 0, Fixed Bit = 1).
+pub fun BuildStatelessResetPacket(unpredictable: Slice[U8], token: Array[U8, 16]) -> List[U8] ! QuicError {
+	if unpredictable.Len() < 5 || unpredictable.Len() > 1200 {
+		return .Err(QuicError.New(
+			.FrameEncoding,
+			ERR_FRAME_ENCODING_ERROR,
+			"stateless reset unpredictable prefix must be 5..1200 bytes",
+		))
+	}
+	let out = List[U8].WithCapacity(unpredictable.Len() + QUIC_STATELESS_RESET_TOKEN_LEN)
+	out.Push((unpredictable[0] & 0x3Fu8) | 0x40u8)
+	out.AppendSlice(unpredictable[1..unpredictable.Len()])
+	out.AppendSlice(token.AsSlice())
+	.Ok(out)
+}
+
+/// Verifies whether `raw` is a syntactically valid RFC 9000 §10.3 Stateless Reset packet matching `expectedToken`
+/// using constant-time token comparison.
+pub fun VerifyStatelessResetPacket(raw: Slice[U8], expectedToken: Array[U8, 16]) -> Bool {
+	if raw.Len() < MIN_STATELESS_RESET_LEN {
+		return false
+	}
+	// RFC 9000 §10.3: Header Form bit (0x80) MUST be 0, Fixed Bit (0x40) MUST be 1.
+	if (raw[0] & 0xC0u8) != 0x40u8 {
+		return false
+	}
+	let tokStart = raw.Len() - QUIC_STATELESS_RESET_TOKEN_LEN
+	crypto.ConstantTimeEq(raw[tokStart..raw.Len()], expectedToken.AsSlice())
+}
+
+def QuicConnection {
+	/// Checks whether `raw` is a valid RFC 9000 §10.3 Stateless Reset matching any active (non-retired)
+	/// peer Connection ID reset token in constant time without short-circuiting across entries.
+	pub fun VerifyStatelessReset(self, raw: Slice[U8]) -> Bool {
+		if raw.Len() < MIN_STATELESS_RESET_LEN {
+			return false
+		}
+		if (raw[0] & 0xC0u8) != 0x40u8 {
+			return false
+		}
+		let tokStart = raw.Len() - QUIC_STATELESS_RESET_TOKEN_LEN
+		let trailing = raw[tokStart..raw.Len()]
+		var matched = false
+		var i: I64 = 0
+		for i < self.peerCids.Len() {
+			let ent = self.peerCids[i]
+			if !ent.retired {
+				if crypto.ConstantTimeEq(trailing, ent.resetToken.AsSlice()) {
+					matched = true
+				}
+			}
+			i += 1
+		}
+		matched
+	}
+}

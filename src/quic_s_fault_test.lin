@@ -1,0 +1,399 @@
+//! Grade-S Permanent Golden Regression, Security & Fault-Injection Tests for `quic`
+//! covering RFC 9000/9001/9002 header tampering, fixed/reserved bits, truncated packets & varints,
+//! 3x anti-amplification enforcement, stateless reset verification, version negotiation,
+//! stream flow-control / max-streams limits, and loss-recovery / ACK range edge cases.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.crypto
+import std.testing
+
+fun FillSeq(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun MakeFakeLongPacket(ver: U32, dcid: Slice[U8], scid: Slice[U8]) -> List[U8] {
+	let pkt = List[U8].WithCapacity(64)
+	pkt.Push(0xC0u8)
+	AppendBeU32(pkt, ver)
+	pkt.Push(dcid.Len() as U8)
+	pkt.AppendSlice(dcid)
+	pkt.Push(scid.Len() as U8)
+	pkt.AppendSlice(scid)
+	pkt.Push(0u8)
+	pkt.Push(24u8)
+	pkt.AppendSlice(FillSeq(24).AsSlice())
+	pkt
+}
+
+@Test
+pub fun TestSFaultTamperedHeadersFixedBitReservedBitsAndTruncated(t: ^testing.Test) {
+	let dcid = HexBytes("8394c8f03e515708")
+	let scid = HexBytes("a1b2c3d4")
+	var kp = t.AssertOk(DeriveInitialKeyPair(dcid.AsSlice()))
+	defer kp.Zeroize()
+
+	let pt: Array[U8, 8] = [0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	let validLong = t.AssertOk(BuildProtectedPacket(.Initial, dcid.AsSlice(), scid.AsSlice(), [], 1u64, -1, false, kp.clientKeys, pt.AsSlice(), 0))
+	let validShort = t.AssertOk(BuildProtectedPacket(.OneRtt, dcid.AsSlice(), [], [], 7u64, 6, false, kp.clientKeys, pt.AsSlice(), 0))
+
+	// 1. Cleared fixed bit (0x40) rejected on both Long & Short headers in both header parsers
+	let badLong = CopyBytes(validLong.AsSlice())
+	badLong[0] = badLong[0] & 0xBFu8
+	t.Equal(t.AssertErr(ParsePacketHeaderPrefix(badLong.AsSlice(), dcid.Len())).wireCode, ERR_PROTOCOL_VIOLATION)
+	t.Equal(t.AssertErr(ParsePacketHeaderBounds(badLong.AsSlice(), dcid.Len())).wireCode, ERR_PROTOCOL_VIOLATION)
+
+	let badShort = CopyBytes(validShort.AsSlice())
+	badShort[0] = badShort[0] & 0xBFu8
+	t.Equal(t.AssertErr(ParsePacketHeaderPrefix(badShort.AsSlice(), dcid.Len())).wireCode, ERR_PROTOCOL_VIOLATION)
+	t.Equal(t.AssertErr(ParsePacketHeaderBounds(badShort.AsSlice(), dcid.Len())).wireCode, ERR_PROTOCOL_VIOLATION)
+
+	// 2. Tampered Long & Short header/payload/tag bytes rejected fail-closed
+	let work = List[U8].WithCapacity(128)
+	let outPt = List[U8].WithCapacity(128)
+	let longFlips: Array[I64, 5] = [0, 6, 15, validLong.Len() - 17, validLong.Len() - 1]
+	var li: I64 = 0
+	for li < 5 {
+		let m = CopyBytes(validLong.AsSlice())
+		m[longFlips[li]] = m[longFlips[li]] ^ 0x01u8
+		t.Assert(UnprotectPacket(m.AsSlice(), dcid.Len(), -1, kp.clientKeys).IsErr())
+		t.Assert(UnprotectPacketInto(work, outPt, m.AsSlice(), dcid.Len(), -1, kp.clientKeys).IsErr())
+		li += 1
+	}
+	let shortFlips: Array[I64, 4] = [0, 1, 1 + dcid.Len(), validShort.Len() - 1]
+	var si: I64 = 0
+	for si < 4 {
+		let m = CopyBytes(validShort.AsSlice())
+		m[shortFlips[si]] = m[shortFlips[si]] ^ 0x01u8
+		t.Assert(UnprotectPacket(m.AsSlice(), dcid.Len(), 6, kp.clientKeys).IsErr())
+		t.Assert(UnprotectPacketInto(work, outPt, m.AsSlice(), dcid.Len(), 6, kp.clientKeys).IsErr())
+		si += 1
+	}
+
+	// 3. Non-zero reserved bits in Short (0x08/0x10/0x18) & Long (0x04/0x08/0x0C) headers rejected in UnprotectPacketInto
+	let shortRes: Array[U8, 3] = [0x08u8, 0x10u8, 0x18u8]
+	let longRes: Array[U8, 3] = [0x04u8, 0x08u8, 0x0Cu8]
+	var ri: I64 = 0
+	for ri < 3 {
+		let shdr = List[U8].WithCapacity(16)
+		shdr.Push(0x40u8 | shortRes[ri])
+		shdr.AppendSlice(dcid.AsSlice())
+		shdr.Push(0x09u8)
+		let spkt = CopyBytes(shdr.AsSlice())
+		t.AssertOk(kp.clientKeys.SealInto(spkt, 9u64, pt.AsSlice(), shdr.AsSlice()))
+		t.AssertOk(kp.clientKeys.ApplyHeaderProtection(spkt, 1 + dcid.Len(), 1))
+		let se = t.AssertErr(UnprotectPacketInto(work, outPt, spkt.AsSlice(), dcid.Len(), 8, kp.clientKeys))
+		t.Equal(se.wireCode, ERR_PROTOCOL_VIOLATION)
+		t.Equal(outPt.Len(), 0)
+
+		let lhdr = List[U8].WithCapacity(32)
+		lhdr.Push(0xC0u8 | longRes[ri])
+		AppendBeU32(lhdr, QUIC_VERSION_1)
+		lhdr.Push(dcid.Len() as U8)
+		lhdr.AppendSlice(dcid.AsSlice())
+		lhdr.Push(0u8)
+		lhdr.Push(0u8)
+		lhdr.Push((1 + pt.Len() + QUIC_AEAD_TAG_LEN) as U8)
+		let pnOff = lhdr.Len()
+		lhdr.Push(0x02u8)
+		let lpkt = CopyBytes(lhdr.AsSlice())
+		t.AssertOk(kp.clientKeys.SealInto(lpkt, 2u64, pt.AsSlice(), lhdr.AsSlice()))
+		t.AssertOk(kp.clientKeys.ApplyHeaderProtection(lpkt, pnOff, 1))
+		let le = t.AssertErr(UnprotectPacketInto(work, outPt, lpkt.AsSlice(), dcid.Len(), 1, kp.clientKeys))
+		t.Equal(le.wireCode, ERR_PROTOCOL_VIOLATION)
+		t.Equal(outPt.Len(), 0)
+		ri += 1
+	}
+
+	// 4. Exhaustive truncation sweep on Long/Short packets + >20B CID + truncated varints
+	var cut: I64 = 0
+	for cut < validLong.Len() {
+		t.Assert(UnprotectPacket(validLong.AsSlice()[0..cut], dcid.Len(), -1, kp.clientKeys).IsErr())
+		if cut < validShort.Len() {
+			t.Assert(UnprotectPacket(validShort.AsSlice()[0..cut], dcid.Len(), 6, kp.clientKeys).IsErr())
+		}
+		cut += 1
+	}
+	let overCid = MakeFakeLongPacket(QUIC_VERSION_1, FillSeq(21).AsSlice(), scid.AsSlice())
+	t.Assert(ParsePacketHeaderPrefix(overCid.AsSlice(), 8).IsErr())
+	t.Assert(ParsePacketHeaderBounds(overCid.AsSlice(), 8).IsErr())
+
+	let truncVars: List[List[U8]] = [
+		[],
+		[0x40u8],
+		[0x80u8],
+		[0x80u8, 1u8],
+		[0x80u8, 1u8, 2u8],
+		[0xC0u8],
+		[0xC0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8],
+	]
+	var tvi: I64 = 0
+	for tvi < truncVars.Len() {
+		t.Assert(DecodeVarint(truncVars[tvi].AsSlice(), 0).IsErr())
+		t.Assert(DecodeVarintMinimal(truncVars[tvi].AsSlice(), 0).IsErr())
+		tvi += 1
+	}
+}
+
+@Test
+pub fun TestSFaultAntiAmplification3xCapAndMigrationBudgetReset(t: ^testing.Test) {
+	let srvSeed = MakeSeed32(101u8)
+	let srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(102u8))
+	var cliCfg = QuicConfig.DefaultClient("amp-s.local")
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = t.AssertOk(QuicConnection.NewClient("10.8.0.1:443", cliCfg, 8101u64))
+	var srv = t.AssertOk(QuicConnection.NewServer("10.8.0.2:48000", srvCfg, 8102u64))
+
+	// Undersized Initial (<1200B) fails and MUST NOT credit anti-amplification budget
+	let shortInit = MakeFakeLongPacket(
+		QUIC_VERSION_1,
+		HexBytes("0102030405060708").AsSlice(),
+		HexBytes("1112131415161718").AsSlice(),
+	)
+	t.Assert(srv.OnDatagramReceived(shortInit.AsSlice(), "10.8.0.2:48000", 100).IsErr())
+	t.Equal(srv.bytesRecvBeforeValidation, 0)
+	t.Equal(srv.RemainingAmplificationBudget(), 0)
+
+	// Complete handshake cleanly
+	var cliTr = MemoryLossyTransport.New("10.8.0.2:48000", 0, 0, 41u64)
+	var srvTr = MemoryLossyTransport.New("10.8.0.1:443", 0, 0, 42u64)
+	t.AssertOk(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 8, 1000))
+	t.Assert(cli.IsEstablished() && srv.IsEstablished() && srv.addressValidated)
+
+	// RFC 9000 §9.3.1: Peer NAT rebind to unvalidated address resets addressValidated=false & enforces 3x cap
+	let sid = t.AssertOk(srv.OpenStream(true))
+	t.AssertOk(srv.StreamWrite(sid, FillSeq(1024).AsSlice(), false))
+
+	let cliSid = t.AssertOk(cli.OpenStream(true))
+	t.AssertOk(cli.StreamWrite(cliSid, "ping".Bytes(), false))
+	let migOpt = t.AssertOk(cli.PollTransmit(2000))
+	t.Assert(migOpt.IsSome())
+	if let .Some(migDgram) = migOpt {
+		_ = t.AssertOk(srv.OnDatagramReceived(migDgram.bytes.AsSlice(), "198.51.100.88:55555", 2010))
+		t.Assert(!srv.addressValidated)
+		t.Equal(srv.bytesRecvBeforeValidation, migDgram.bytes.Len())
+		t.Equal(srv.bytesSentBeforeValidation, 0)
+	}
+
+	var drained: I64 = 0
+	for drained < 10 {
+		match t.AssertOk(srv.PollTransmit(2020)) {
+			.Some(_) => drained += 1
+			.None => break
+		}
+	}
+	t.Assert(srv.bytesSentBeforeValidation <= srv.bytesRecvBeforeValidation * ANTI_AMPLIFICATION_FACTOR)
+	t.Assert(srv.amplificationBlocks >= 1)
+}
+
+@Test
+pub fun TestSFaultStatelessResetVerificationAndSpoofRejection(t: ^testing.Test) {
+	let secret = MakeSeed32(111u8)
+	let cid = HexBytes("0102030405060708")
+	let empty: List[U8] = []
+	t.Assert(DeriveStatelessResetToken(empty.AsSlice(), cid.AsSlice()).IsErr())
+	t.Assert(DeriveStatelessResetToken(secret.AsSlice(), empty.AsSlice()).IsErr())
+	t.Assert(DeriveStatelessResetToken(secret.AsSlice(), FillSeq(21).AsSlice()).IsErr())
+
+	let tok1 = t.AssertOk(DeriveStatelessResetToken(secret.AsSlice(), cid.AsSlice()))
+	let tok2 = t.AssertOk(DeriveStatelessResetToken(secret.AsSlice(), cid.AsSlice()))
+	t.Assert(SlicesEq(tok1.AsSlice(), tok2.AsSlice()))
+
+	let rand5: Array[U8, 5] = [0xFFu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+	let resetMin = t.AssertOk(BuildStatelessResetPacket(rand5.AsSlice(), tok1))
+	t.Equal(resetMin.Len(), MIN_STATELESS_RESET_LEN)
+	t.Equal(resetMin[0] & 0xC0u8, 0x40u8)
+	t.Assert(VerifyStatelessResetPacket(resetMin.AsSlice(), tok1))
+
+	let rand4: Array[U8, 4] = [0x40u8, 0x11u8, 0x22u8, 0x33u8]
+	t.Assert(BuildStatelessResetPacket(rand4.AsSlice(), tok1).IsErr())
+
+	// Spoofed/malformed reset rejections: <21B, Long form (0x80), cleared fixed bit (0x40), token bit-flips
+	t.Assert(!VerifyStatelessResetPacket(resetMin.AsSlice()[0..20], tok1))
+	let badForm = CopyBytes(resetMin.AsSlice())
+	badForm[0] = badForm[0] | 0x80u8
+	t.Assert(!VerifyStatelessResetPacket(badForm.AsSlice(), tok1))
+	let badFixed = CopyBytes(resetMin.AsSlice())
+	badFixed[0] = badFixed[0] & 0xBFu8
+	t.Assert(!VerifyStatelessResetPacket(badFixed.AsSlice(), tok1))
+	var bi: I64 = 0
+	for bi < QUIC_STATELESS_RESET_TOKEN_LEN {
+		let flipped = CopyBytes(resetMin.AsSlice())
+		flipped[5 + bi] = flipped[5 + bi] ^ 0x01u8
+		t.Assert(!VerifyStatelessResetPacket(flipped.AsSlice(), tok1))
+		bi += 1
+	}
+
+	// Connection-level active CID token verification + retired CID rejection
+	var cli = t.AssertOk(QuicConnection.NewClient("10.9.0.1:443", QuicConfig.DefaultClient("sr.local"), 9101u64))
+	let cidA = HexBytes("aa01020304050607")
+	let cidB = HexBytes("bb01020304050607")
+	let cidC = HexBytes("cc01020304050607")
+	let tokA = t.AssertOk(DeriveStatelessResetToken(secret.AsSlice(), cidA.AsSlice()))
+	let tokB = t.AssertOk(DeriveStatelessResetToken(secret.AsSlice(), cidB.AsSlice()))
+	let tokC = t.AssertOk(DeriveStatelessResetToken(secret.AsSlice(), cidC.AsSlice()))
+	t.AssertOk(cli.OnNewConnectionIdFrame(1u64, 0u64, cidA, tokA))
+	t.AssertOk(cli.OnNewConnectionIdFrame(2u64, 0u64, cidB, tokB))
+
+	let resetA = t.AssertOk(BuildStatelessResetPacket(rand5.AsSlice(), tokA))
+	let resetB = t.AssertOk(BuildStatelessResetPacket(rand5.AsSlice(), tokB))
+	t.Assert(cli.VerifyStatelessReset(resetA.AsSlice()))
+	t.Assert(cli.VerifyStatelessReset(resetB.AsSlice()))
+
+	// Retire seq 1 via retirePriorTo=2 -> tokA rejected, tokB remains valid
+	t.AssertOk(cli.OnNewConnectionIdFrame(3u64, 2u64, cidC, tokC))
+	t.Assert(!cli.VerifyStatelessReset(resetA.AsSlice()))
+	t.Assert(cli.VerifyStatelessReset(resetB.AsSlice()))
+}
+
+@Test
+pub fun TestSFaultVersionNegotiationAndUnsupportedVersionRejection(t: ^testing.Test) {
+	let dcid = HexBytes("0102030405060708")
+	let scid = HexBytes("f1f2f3f4f5f6f7f8")
+	let quicV2: U32 = 0x6B3343CFu32
+	let vers: Array[U32, 2] = [QUIC_VERSION_1, quicV2]
+
+	// 1. Valid Version Negotiation round-trip + unused fixed bit=0 accepted per RFC 9000 §17.2.1
+	let vnPkt = t.AssertOk(BuildVersionNegotiationPacket(dcid.AsSlice(), scid.AsSlice(), vers.AsSlice()))
+	let parsed = t.AssertOk(ParseVersionNegotiationPacket(vnPkt.AsSlice()))
+	t.Assert(SlicesEq(parsed.dcid.AsSlice(), dcid.AsSlice()))
+	t.Assert(SlicesEq(parsed.scid.AsSlice(), scid.AsSlice()))
+	t.Equal(parsed.supportedVersions.Len(), 2)
+	t.Equal(parsed.supportedVersions[0], QUIC_VERSION_1)
+	t.Equal(parsed.supportedVersions[1], quicV2)
+
+	let vnUnusedCleared = CopyBytes(vnPkt.AsSlice())
+	vnUnusedCleared[0] = 0x80u8
+	t.Assert(ParseVersionNegotiationPacket(vnUnusedCleared.AsSlice()).IsOk())
+
+	// 2. Malformed Version Negotiation packets rejected
+	let emptyVers: List[U32] = []
+	let zeroVer: Array[U32, 2] = [QUIC_VERSION_1, 0x00000000u32]
+	t.Assert(BuildVersionNegotiationPacket(dcid.AsSlice(), scid.AsSlice(), emptyVers.AsSlice()).IsErr())
+	t.Assert(BuildVersionNegotiationPacket(dcid.AsSlice(), scid.AsSlice(), zeroVer.AsSlice()).IsErr())
+
+	let misalign = CopyBytes(vnPkt.AsSlice())
+	misalign.Push(0xAAu8)
+	let shortForm = CopyBytes(vnPkt.AsSlice())
+	shortForm[0] = 0x40u8
+	let nonZeroVer = CopyBytes(vnPkt.AsSlice())
+	nonZeroVer[4] = 0x01u8
+	let withZeroEntry = CopyBytes(vnPkt.AsSlice())
+	AppendBeU32(withZeroEntry, 0x00000000u32)
+	t.Assert(ParseVersionNegotiationPacket(misalign.AsSlice()).IsErr())
+	t.Assert(ParseVersionNegotiationPacket(shortForm.AsSlice()).IsErr())
+	t.Assert(ParseVersionNegotiationPacket(nonZeroVer.AsSlice()).IsErr())
+	t.Assert(ParseVersionNegotiationPacket(withZeroEntry.AsSlice()).IsErr())
+	t.Assert(ParseVersionNegotiationPacket(vnPkt.AsSlice()[0..10]).IsErr())
+	t.Assert(ParseVersionNegotiationPacket(vnPkt.AsSlice()[0..vnPkt.Len() - 8]).IsErr())
+
+	// 3. Unsupported versions rejected fail-closed in header parsers and QuicConnection
+	let badVersions: Array[U32, 4] = [0x00000000u32, 0x00000002u32, 0x6B3343CFu32, 0xFF00001Du32]
+	var srv = t.AssertOk(QuicConnection.NewServer("10.10.0.2:50000", QuicConfig.DefaultServer(MakeSeed32(121u8), MakeSeed32(122u8)), 9201u64))
+	var vi: I64 = 0
+	for vi < 4 {
+		let pkt = MakeFakeLongPacket(badVersions[vi], dcid.AsSlice(), scid.AsSlice())
+		t.Equal(t.AssertErr(ParsePacketHeaderPrefix(pkt.AsSlice(), 8)).wireCode, ERR_PROTOCOL_VIOLATION)
+		t.Equal(t.AssertErr(ParsePacketHeaderBounds(pkt.AsSlice(), 8)).wireCode, ERR_PROTOCOL_VIOLATION)
+		t.Equal(
+			t.AssertErr(srv.OnDatagramReceived(pkt.AsSlice(), "10.10.0.2:50000", 1000)).wireCode,
+			ERR_PROTOCOL_VIOLATION,
+		)
+		vi += 1
+	}
+}
+
+@Test
+pub fun TestSFaultStreamFlowControlMaxStreamsAndLossRecoveryAckEdges(t: ^testing.Test) {
+	// 1. Tight connection & stream flow control + MAX_STREAMS + dynamic credit replenishment
+	let srvSeed = MakeSeed32(131u8)
+	var srvCfg = QuicConfig.DefaultServer(srvSeed, MakeSeed32(132u8))
+	srvCfg.initialMaxStreamsBidi = 1u64
+	srvCfg.initialMaxStreamsUni = 1u64
+	srvCfg.initialMaxStreamData = 16u64
+	srvCfg.initialMaxData = 24u64
+	var cliCfg = QuicConfig.DefaultClient("fc.local")
+	cliCfg.initialMaxStreamsBidi = 1u64
+	cliCfg.initialMaxStreamsUni = 1u64
+	cliCfg.initialMaxStreamData = 16u64
+	cliCfg.initialMaxData = 24u64
+	cliCfg.expectedServerEd25519Pub = .Some(crypto.Ed25519PublicKey(srvSeed))
+
+	var cli = t.AssertOk(QuicConnection.NewClient("10.11.0.1:443", cliCfg, 9301u64))
+	var srv = t.AssertOk(QuicConnection.NewServer("10.11.0.2:49000", srvCfg, 9302u64))
+	var cliTr = MemoryLossyTransport.New("10.11.0.2:49000", 0, 0, 51u64)
+	var srvTr = MemoryLossyTransport.New("10.11.0.1:443", 0, 0, 52u64)
+	t.AssertOk(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 8, 1000))
+
+	let b0 = t.AssertOk(cli.OpenStream(true))
+	t.Equal(t.AssertErr(cli.OpenStream(true)).wireCode, ERR_STREAM_LIMIT_ERROR)
+	let u0 = t.AssertOk(cli.OpenStream(false))
+	t.Equal(t.AssertErr(cli.OpenStream(false)).wireCode, ERR_STREAM_LIMIT_ERROR)
+
+	t.AssertOk(cli.StreamWrite(b0, "0123456789abcdef".Bytes(), false))
+	t.Equal(t.AssertErr(cli.StreamWrite(b0, "x".Bytes(), false)).wireCode, ERR_FLOW_CONTROL_ERROR)
+	t.AssertOk(DriveSansIoPair(var cli, var srv, var cliTr, var srvTr, 2, 1200))
+	t.Equal(t.AssertErr(cli.StreamWrite(u0, "123456789".Bytes(), false)).wireCode, ERR_FLOW_CONTROL_ERROR)
+
+	// Credit replenishment unblocks stream/conn writes and new stream creation
+	_ = t.AssertOk(cli.DispatchFrame(.ApplicationData, .MaxData(64u64), 1300))
+	_ = t.AssertOk(cli.DispatchFrame(.ApplicationData, .MaxStreamData(b0, 48u64), 1300))
+	_ = t.AssertOk(cli.DispatchFrame(.ApplicationData, .MaxStreams(true, 2u64), 1300))
+	t.AssertOk(cli.StreamWrite(b0, "more-after-credit".Bytes(), true))
+	t.Equal(t.AssertOk(cli.OpenStream(true)), 4u64)
+
+	// Receive flow-control & final-size conflict checks
+	var st = QuicStreamState.New(0u64, 64u64, 16u64)
+	t.AssertOk(st.OnRecvData(0u64, false, "hello".Bytes()))
+	t.Equal(t.AssertErr(st.OnRecvData(0u64, true, "hi".Bytes())).wireCode, ERR_FINAL_SIZE_ERROR)
+	t.AssertOk(st.OnRecvData(5u64, true, "world".Bytes()))
+	t.Equal(t.AssertErr(st.OnRecvData(10u64, false, "!".Bytes())).wireCode, ERR_FINAL_SIZE_ERROR)
+	var st2 = QuicStreamState.New(4u64, 64u64, 8u64)
+	t.Equal(t.AssertErr(st2.OnRecvData(4u64, false, "12345".Bytes())).wireCode, ERR_FLOW_CONTROL_ERROR)
+
+	// 2. Selective ACK (>4 ranges binary-search path), compaction past 640 PNs, invalid ACK rejects, PTO cap
+	let recvPns: List[U64] = []
+	var pn: U64 = 0u64
+	for pn < 700u64 {
+		if pn % 3u64 != 1u64 {
+			RecordRecvPn(recvPns, pn)
+		}
+		pn += 1u64
+	}
+	let beforeDup = recvPns.Len()
+	RecordRecvPn(recvPns, 699u64)
+	t.Equal(recvPns.Len(), beforeDup)
+	let ranges = BuildSelectiveAckRanges(recvPns)
+	t.Assert(ranges.Len() > 8 && ranges.Len() <= MAX_ACK_RANGES)
+	t.Assert(IsPnInRanges(699u64, ranges) && !IsPnInRanges(697u64, ranges))
+
+	let ackBuf = List[U8].WithCapacity(256)
+	t.AssertOk(EncodeFrame(ackBuf, .Ack(ranges[0].largest, 5u64, ranges)))
+	t.Equal(t.AssertOk(DecodeFrames(ackBuf.AsSlice())).Len(), 1)
+	let emptyAck: List[AckRange] = []
+	t.Assert(EncodeFrame(ackBuf, .Ack(10u64, 0u64, emptyAck)).IsErr())
+	let overlap: List[AckRange] = [
+		AckRange{ smallest: 5u64; largest: 10u64 },
+		AckRange{ smallest: 2u64; largest: 5u64 },
+	]
+	t.Assert(EncodeFrame(ackBuf, .Ack(10u64, 0u64, overlap)).IsErr())
+	let truncEcn: Array[U8, 7] = [0x03u8, 5u8, 0u8, 0u8, 0u8, 1u8, 2u8]
+	t.Assert(DecodeFrames(truncEcn.AsSlice()).IsErr())
+
+	var ld = LossDetectionState.New(.NewReno)
+	var k: I64 = 0
+	for k < 12 {
+		ld.cc.OnPacketSent(1200)
+		ld.cc.OnPacketsLost(1200, 100 + k * 100, 150 + k * 100)
+		t.Assert(ld.cc.cwnd >= ld.cc.MinWindow())
+		k += 1
+	}
+	t.Equal(ld.rtt.PtoMs(8), ld.rtt.PtoMs(10))
+}

@@ -191,7 +191,7 @@ jobs:
           [package]
           name = "quic_probe"
           version = "0.1.0"
-          lin = ">=0.22.0-rc.2"
+          lin = ">=0.22.0"
           entry = "src"
           license = "Apache-2.0"
 
