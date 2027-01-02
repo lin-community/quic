@@ -28,61 +28,120 @@ pub fun BuildProtectedPacketInto(
 	}
 	dst.Clear()
 	let pnLen = PacketNumberEncodedLen(pn, largestAcked)
-	// Ensure payload + pnLen >= 4 so HP sample at pnOffset+4 always has >= 16 bytes of ciphertext+tag.
 	let minPayloadForHp = if 4 - pnLen > 0 { 4 - pnLen } else { 1 }
-
-	if ptype == .OneRtt {
-		// Stack-allocated Short Header (max 1 + 20 + 4 = 25 bytes) avoids heap allocation for AAD.
-		var hdrBuf: Array[U8, 32] = Array.Zero()
-		var first: U8 = 0x40u8 | ((pnLen - 1) as U8)
-		if keyPhase {
-			first = first | 0x04u8
-		}
-		hdrBuf[0] = first
-		var hLen: I64 = 1
-		var di: I64 = 0
-		for di < dcid.Len() {
-			hdrBuf[hLen] = dcid[di]
-			hLen += 1
-			di += 1
-		}
-		let pnOffset = hLen
-		var shift = (pnLen - 1) * 8
-		for shift >= 0 {
-			hdrBuf[hLen] = ((pn >> (shift as U64)) & 0xFFu64) as U8
-			hLen += 1
-			shift -= 8
-		}
-
-		let basePtLen = if payloadFrames.Len() < minPayloadForHp {
-			minPayloadForHp
-		} else {
-			payloadFrames.Len()
-		}
-		let needPad = minPacketBytes - (hLen + basePtLen + QUIC_AEAD_TAG_LEN)
-		let totalPtLen = if needPad > 0 {
-			basePtLen + needPad
-		} else {
-			basePtLen
-		}
-		let aadSlice = hdrBuf.AsSlice()[0..hLen]
-		dst.Reserve(hLen + totalPtLen + QUIC_AEAD_TAG_LEN)
-		dst.AppendSlice(aadSlice)
-		if totalPtLen == payloadFrames.Len() {
-			try keys.SealInto(dst, pn, payloadFrames, aadSlice)
-		} else {
-			let ptBuf = List[U8].WithCapacity(totalPtLen)
-			ptBuf.AppendSlice(payloadFrames)
-			for ptBuf.Len() < totalPtLen {
-				ptBuf.Push(0x00u8)
-			}
-			try keys.SealInto(dst, pn, ptBuf.AsSlice(), aadSlice)
-		}
-		try keys.ApplyHeaderProtection(dst, pnOffset, pnLen)
-		return .Ok(.())
+	if ptype != .OneRtt {
+		return BuildProtectedLongHeaderInto(
+			dst,
+			ptype,
+			dcid,
+			scid,
+			token,
+			pn,
+			pnLen,
+			minPayloadForHp,
+			keys,
+			payloadFrames,
+			minPacketBytes,
+		)
 	}
 
-	// Long Header
+	// Stack-allocated Short Header (max 1 + 20 + 4 = 25 bytes) avoids heap allocation for AAD.
+	var hdrBuf: Array[U8, 32] = Array.Zero()
+	var first: U8 = 0x40u8 | ((pnLen - 1) as U8)
+	if keyPhase {
+		first = first | 0x04u8
+	}
+	hdrBuf[0] = first
+	let dcidLen = dcid.Len()
+	var di: I64 = 0
+	for di < dcidLen {
+		hdrBuf[1 + di] = dcid[di]
+		di += 1
+	}
+	let pnOffset = 1 + dcidLen
+	if pnLen == 1 {
+		hdrBuf[pnOffset] = (pn & 0xFFu64) as U8
+	} else if pnLen == 2 {
+		hdrBuf[pnOffset] = ((pn >> 8u64) & 0xFFu64) as U8
+		hdrBuf[pnOffset + 1] = (pn & 0xFFu64) as U8
+	} else if pnLen == 3 {
+		hdrBuf[pnOffset] = ((pn >> 16u64) & 0xFFu64) as U8
+		hdrBuf[pnOffset + 1] = ((pn >> 8u64) & 0xFFu64) as U8
+		hdrBuf[pnOffset + 2] = (pn & 0xFFu64) as U8
+	} else {
+		hdrBuf[pnOffset] = ((pn >> 24u64) & 0xFFu64) as U8
+		hdrBuf[pnOffset + 1] = ((pn >> 16u64) & 0xFFu64) as U8
+		hdrBuf[pnOffset + 2] = ((pn >> 8u64) & 0xFFu64) as U8
+		hdrBuf[pnOffset + 3] = (pn & 0xFFu64) as U8
+	}
+	let hLen = pnOffset + pnLen
+
+	let basePtLen = if payloadFrames.Len() < minPayloadForHp {
+		minPayloadForHp
+	} else {
+		payloadFrames.Len()
+	}
+	let needPad = minPacketBytes - (hLen + basePtLen + QUIC_AEAD_TAG_LEN)
+	let totalPtLen = if needPad > 0 {
+		basePtLen + needPad
+	} else {
+		basePtLen
+	}
+	let aadSlice = hdrBuf.AsSlice()[0..hLen]
+	dst.Reserve(hLen + totalPtLen + QUIC_AEAD_TAG_LEN)
+	dst.AppendSlice(aadSlice)
+	if totalPtLen == payloadFrames.Len() {
+		try keys.SealInto(dst, pn, payloadFrames, aadSlice)
+	} else {
+		try SealPaddedInto(keys, dst, pn, payloadFrames, totalPtLen, aadSlice)
+	}
+	let sampleOff = pnOffset + 4
+	let mask = try keys.ComputeHeaderMask(dst.AsSlice()[sampleOff..sampleOff + 16])
+	dst[0] = first ^ (mask[0] & 0x1Fu8)
+	dst[pnOffset] = dst[pnOffset] ^ mask[1]
+	if pnLen >= 2 {
+		dst[pnOffset + 1] = dst[pnOffset + 1] ^ mask[2]
+	}
+	if pnLen >= 3 {
+		dst[pnOffset + 2] = dst[pnOffset + 2] ^ mask[3]
+	}
+	if pnLen == 4 {
+		dst[pnOffset + 3] = dst[pnOffset + 3] ^ mask[4]
+	}
+	.Ok(.())
+}
+
+@Cold
+fun SealPaddedInto(
+	keys: QuicPacketKeys,
+	dst: List[U8],
+	pn: U64,
+	payloadFrames: Slice[U8],
+	totalPtLen: I64,
+	aad: Slice[U8],
+) -> Unit ! QuicError {
+	let ptBuf = List[U8].WithCapacity(totalPtLen)
+	ptBuf.AppendSlice(payloadFrames)
+	for ptBuf.Len() < totalPtLen {
+		ptBuf.Push(0x00u8)
+	}
+	keys.SealInto(dst, pn, ptBuf.AsSlice(), aad)
+}
+
+@Cold
+fun BuildProtectedLongHeaderInto(
+	dst: List[U8],
+	ptype: PacketType,
+	dcid: Slice[U8],
+	scid: Slice[U8],
+	token: Slice[U8],
+	pn: U64,
+	pnLen: I64,
+	minPayloadForHp: I64,
+	keys: QuicPacketKeys,
+	payloadFrames: Slice[U8],
+	minPacketBytes: I64,
+) -> Unit ! QuicError {
 	let typeBits: U8 = match ptype {
 		.Initial => 0x00u8
 		.ZeroRtt => 0x10u8
@@ -110,25 +169,22 @@ pub fun BuildProtectedPacketInto(
 		payloadFrames.Len()
 	}
 	var payloadWithMeta = pnLen + targetPtLen + QUIC_AEAD_TAG_LEN
-	var lenFieldBytes = VarintEncodedLen(payloadWithMeta as U64)
+	let lenFieldBytes = VarintEncodedLen(payloadWithMeta as U64)
 	if headerPrefix.Len() + lenFieldBytes + payloadWithMeta < minPacketBytes {
 		let rem = minPacketBytes - headerPrefix.Len()
-		var padLenField = 2
-		if rem - 1 <= 63 {
-			padLenField = 1
+		let padLenField = if rem - 1 <= 63 {
+			1
 		} else if rem - 2 <= 16_383 {
-			padLenField = 2
+			2
 		} else {
-			padLenField = 4
+			4
 		}
 		let desiredPayloadWithMeta = rem - padLenField
 		if desiredPayloadWithMeta > payloadWithMeta {
 			targetPtLen = desiredPayloadWithMeta - pnLen - QUIC_AEAD_TAG_LEN
 			payloadWithMeta = desiredPayloadWithMeta
 		}
-		lenFieldBytes = VarintEncodedLen(payloadWithMeta as U64)
 	}
-	_ = lenFieldBytes
 
 	try AppendVarint(headerPrefix, payloadWithMeta as U64)
 	let pnOffset = headerPrefix.Len()
@@ -138,12 +194,7 @@ pub fun BuildProtectedPacketInto(
 	if targetPtLen == payloadFrames.Len() {
 		try keys.SealInto(dst, pn, payloadFrames, headerPrefix.AsSlice())
 	} else {
-		let ptBuf = List[U8].WithCapacity(targetPtLen)
-		ptBuf.AppendSlice(payloadFrames)
-		for ptBuf.Len() < targetPtLen {
-			ptBuf.Push(0x00u8)
-		}
-		try keys.SealInto(dst, pn, ptBuf.AsSlice(), headerPrefix.AsSlice())
+		try SealPaddedInto(keys, dst, pn, payloadFrames, targetPtLen, headerPrefix.AsSlice())
 	}
 	try keys.ApplyHeaderProtection(dst, pnOffset, pnLen)
 	.Ok(.())
@@ -162,10 +213,15 @@ pub fun BuildProtectedPacket(
 	payloadFrames: Slice[U8],
 	minPacketBytes: I64,
 ) -> List[U8] ! QuicError {
-	let estCap = if minPacketBytes > payloadFrames.Len() + 64 {
+	let baseCap = if ptype == .OneRtt {
+		1 + dcid.Len() + 4 + payloadFrames.Len() + QUIC_AEAD_TAG_LEN
+	} else {
+		payloadFrames.Len() + 64 + token.Len()
+	}
+	let estCap = if minPacketBytes > baseCap {
 		minPacketBytes
 	} else {
-		payloadFrames.Len() + 64
+		baseCap
 	}
 	let pkt = List[U8].WithCapacity(estCap)
 	try BuildProtectedPacketInto(
@@ -182,6 +238,32 @@ pub fun BuildProtectedPacket(
 		minPacketBytes,
 	)
 	.Ok(pkt)
+}
+
+@Cold
+fun OpenWithLongAadInto(
+	workBuf: List[U8],
+	outPayload: List[U8],
+	raw: Slice[U8],
+	unmaskedFirst: U8,
+	pnOffset: I64,
+	pnLen: I64,
+	mask: Array[U8, 5],
+	fullPn: U64,
+	payloadEnd: I64,
+	keys: QuicPacketKeys,
+) -> Unit ! QuicError {
+	let aadEnd = pnOffset + pnLen
+	workBuf.Clear()
+	workBuf.Reserve(aadEnd)
+	workBuf.Push(unmaskedFirst)
+	workBuf.AppendSlice(raw[1..pnOffset])
+	var j: I64 = 0
+	for j < pnLen {
+		workBuf.Push(raw[pnOffset + j] ^ mask[1 + j])
+		j += 1
+	}
+	keys.OpenInto(outPayload, fullPn, raw[aadEnd..payloadEnd], workBuf.AsSlice()[0..aadEnd])
 }
 
 /// Removes header protection, reconstructs packet number, and AEAD-opens a single QUIC packet from `raw`,
@@ -205,7 +287,8 @@ pub fun UnprotectPacketInto(
 	}
 	let mask = try keys.ComputeHeaderMask(raw[sampleOff..sampleOff + 16])
 	let first = raw[0]
-	let unmaskedFirst = if ptype == .OneRtt {
+	let isOneRtt = ptype == .OneRtt
+	let unmaskedFirst = if isOneRtt {
 		first ^ (mask[0] & 0x1Fu8)
 	} else {
 		first ^ (mask[0] & 0x0Fu8)
@@ -215,24 +298,22 @@ pub fun UnprotectPacketInto(
 	if aadEnd + QUIC_AEAD_TAG_LEN > payloadEnd {
 		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ciphertext shorter than AEAD tag"))
 	}
-	var truncPn: U64 = 0u64
-	var pi: I64 = 0
-	for pi < pnLen {
-		let b = raw[pnOffset + pi] ^ mask[1 + pi]
-		truncPn = (truncPn << 8u64) | (b as U64)
-		pi += 1
+	let b0 = raw[pnOffset] ^ mask[1]
+	var truncPn = b0 as U64
+	if pnLen >= 2 {
+		truncPn = (truncPn << 8u64) | ((raw[pnOffset + 1] ^ mask[2]) as U64)
+	}
+	if pnLen >= 3 {
+		truncPn = (truncPn << 8u64) | ((raw[pnOffset + 2] ^ mask[3]) as U64)
+	}
+	if pnLen == 4 {
+		truncPn = (truncPn << 8u64) | ((raw[pnOffset + 3] ^ mask[4]) as U64)
 	}
 	let fullPn = DecodePacketNumber(largestPn, truncPn, pnLen)
-	let keyPhase = if ptype == .OneRtt {
-		(unmaskedFirst & 0x04u8) != 0u8
-	} else {
-		false
-	}
-
+	let keyPhase = isOneRtt && (unmaskedFirst & 0x04u8) != 0u8
 	outPayload.Clear()
-	outPayload.Reserve(payloadEnd - aadEnd)
+	outPayload.Reserve(payloadEnd - aadEnd - QUIC_AEAD_TAG_LEN)
 	if aadEnd <= 32 {
-		// Stack-allocated unmasked AAD for Short Headers (<=25B) and compact Long Headers: zero payload memcpy!
 		var aadBuf: Array[U8, 32] = Array.Zero()
 		aadBuf[0] = unmaskedFirst
 		var i: I64 = 1
@@ -240,36 +321,31 @@ pub fun UnprotectPacketInto(
 			aadBuf[i] = raw[i]
 			i += 1
 		}
-		var j: I64 = 0
-		for j < pnLen {
-			aadBuf[pnOffset + j] = raw[pnOffset + j] ^ mask[1 + j]
-			j += 1
+		aadBuf[pnOffset] = b0
+		if pnLen >= 2 {
+			aadBuf[pnOffset + 1] = raw[pnOffset + 1] ^ mask[2]
+		}
+		if pnLen >= 3 {
+			aadBuf[pnOffset + 2] = raw[pnOffset + 2] ^ mask[3]
+		}
+		if pnLen == 4 {
+			aadBuf[pnOffset + 3] = raw[pnOffset + 3] ^ mask[4]
 		}
 		try keys.OpenInto(outPayload, fullPn, raw[aadEnd..payloadEnd], aadBuf.AsSlice()[0..aadEnd])
 	} else {
-		workBuf.Clear()
-		workBuf.Reserve(aadEnd)
-		workBuf.Push(unmaskedFirst)
-		workBuf.AppendSlice(raw[1..pnOffset])
-		var j: I64 = 0
-		for j < pnLen {
-			workBuf.Push(raw[pnOffset + j] ^ mask[1 + j])
-			j += 1
-		}
-		try keys.OpenInto(outPayload, fullPn, raw[aadEnd..payloadEnd], workBuf.AsSlice()[0..aadEnd])
+		try OpenWithLongAadInto(workBuf, outPayload, raw, unmaskedFirst, pnOffset, pnLen, mask, fullPn, payloadEnd, keys)
 	}
 
 	// RFC 9000 §17.2 / §17.3.1: check reserved bits AFTER removing both packet and header protection.
-	if ptype == .OneRtt {
-		if (unmaskedFirst & 0x18u8) != 0u8 {
-			outPayload.Clear()
-			return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "non-zero reserved bits in Short Header"))
+	let reservedMask: U8 = if isOneRtt { 0x18u8 } else { 0x0Cu8 }
+	if (unmaskedFirst & reservedMask) != 0u8 {
+		outPayload.Clear()
+		let msg = if isOneRtt {
+			"non-zero reserved bits in Short Header"
+		} else {
+			"non-zero reserved bits in Long Header"
 		}
-	} else {
-		if (unmaskedFirst & 0x0Cu8) != 0u8 {
-			outPayload.Clear()
-			return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "non-zero reserved bits in Long Header"))
-		}
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, msg))
 	}
 	.Ok(.(fullPn, keyPhase, payloadEnd))
 }
@@ -291,7 +367,8 @@ pub fun UnprotectPacket(
 	}
 	let mask = try keys.ComputeHeaderMask(raw[sampleOff..sampleOff + 16])
 	let first = raw[0]
-	let unmaskedFirst = if hdr.packetType == .OneRtt {
+	let isOneRtt = hdr.packetType == .OneRtt
+	let unmaskedFirst = if isOneRtt {
 		first ^ (mask[0] & 0x1Fu8)
 	} else {
 		first ^ (mask[0] & 0x0Fu8)
@@ -301,18 +378,22 @@ pub fun UnprotectPacket(
 	if aadEnd + QUIC_AEAD_TAG_LEN > hdr.payloadEnd {
 		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ciphertext shorter than AEAD tag"))
 	}
-	var truncPn: U64 = 0u64
-	var pi: I64 = 0
-	for pi < pnLen {
-		let b = raw[hdr.pnOffset + pi] ^ mask[1 + pi]
-		truncPn = (truncPn << 8u64) | (b as U64)
-		pi += 1
+	let b0 = raw[hdr.pnOffset] ^ mask[1]
+	var truncPn = b0 as U64
+	if pnLen >= 2 {
+		truncPn = (truncPn << 8u64) | ((raw[hdr.pnOffset + 1] ^ mask[2]) as U64)
 	}
-	if hdr.packetType == .OneRtt {
+	if pnLen >= 3 {
+		truncPn = (truncPn << 8u64) | ((raw[hdr.pnOffset + 2] ^ mask[3]) as U64)
+	}
+	if pnLen == 4 {
+		truncPn = (truncPn << 8u64) | ((raw[hdr.pnOffset + 3] ^ mask[4]) as U64)
+	}
+	if isOneRtt {
 		hdr.keyPhase = (unmaskedFirst & 0x04u8) != 0u8
 	}
 	let fullPn = DecodePacketNumber(largestPn, truncPn, pnLen)
-	let pt = List[U8].WithCapacity(hdr.payloadEnd - aadEnd)
+	let pt = List[U8].WithCapacity(hdr.payloadEnd - aadEnd - QUIC_AEAD_TAG_LEN)
 	if aadEnd <= 32 {
 		var aadBuf: Array[U8, 32] = Array.Zero()
 		aadBuf[0] = unmaskedFirst
@@ -321,32 +402,30 @@ pub fun UnprotectPacket(
 			aadBuf[i] = raw[i]
 			i += 1
 		}
-		var j: I64 = 0
-		for j < pnLen {
-			aadBuf[hdr.pnOffset + j] = raw[hdr.pnOffset + j] ^ mask[1 + j]
-			j += 1
+		aadBuf[hdr.pnOffset] = b0
+		if pnLen >= 2 {
+			aadBuf[hdr.pnOffset + 1] = raw[hdr.pnOffset + 1] ^ mask[2]
+		}
+		if pnLen >= 3 {
+			aadBuf[hdr.pnOffset + 2] = raw[hdr.pnOffset + 2] ^ mask[3]
+		}
+		if pnLen == 4 {
+			aadBuf[hdr.pnOffset + 3] = raw[hdr.pnOffset + 3] ^ mask[4]
 		}
 		try keys.OpenInto(pt, fullPn, raw[aadEnd..hdr.payloadEnd], aadBuf.AsSlice()[0..aadEnd])
 	} else {
 		let aadList = List[U8].WithCapacity(aadEnd)
-		aadList.Push(unmaskedFirst)
-		aadList.AppendSlice(raw[1..hdr.pnOffset])
-		var j: I64 = 0
-		for j < pnLen {
-			aadList.Push(raw[hdr.pnOffset + j] ^ mask[1 + j])
-			j += 1
-		}
-		try keys.OpenInto(pt, fullPn, raw[aadEnd..hdr.payloadEnd], aadList.AsSlice())
+		try OpenWithLongAadInto(aadList, pt, raw, unmaskedFirst, hdr.pnOffset, pnLen, mask, fullPn, hdr.payloadEnd, keys)
 	}
 	// RFC 9000 §17.2 / §17.3.1: check reserved bits AFTER removing both packet and header protection.
-	if hdr.packetType == .OneRtt {
-		if (unmaskedFirst & 0x18u8) != 0u8 {
-			return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "non-zero reserved bits in Short Header"))
+	let reservedMask: U8 = if isOneRtt { 0x18u8 } else { 0x0Cu8 }
+	if (unmaskedFirst & reservedMask) != 0u8 {
+		let msg = if isOneRtt {
+			"non-zero reserved bits in Short Header"
+		} else {
+			"non-zero reserved bits in Long Header"
 		}
-	} else {
-		if (unmaskedFirst & 0x0Cu8) != 0u8 {
-			return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, "non-zero reserved bits in Long Header"))
-		}
+		return .Err(QuicError.New(.ProtocolViolation, ERR_PROTOCOL_VIOLATION, msg))
 	}
 	.Ok(UnprotectedPacket{
 		header: hdr

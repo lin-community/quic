@@ -245,6 +245,7 @@ pub fun ParsePacketHeaderPrefix(raw: Slice[U8], shortDcidLen: I64) -> PacketHead
 
 /// Zero-allocation structural header parser returning `(packetType, pnOffset, payloadEnd)`
 /// with the exact same RFC 9000 validation bounds as `ParsePacketHeaderPrefix`.
+@Inline
 pub fun ParsePacketHeaderBounds(raw: Slice[U8], shortDcidLen: I64) -> struct(PacketType, I64, I64) ! QuicError {
 	let n = raw.Len()
 	if n < 2 {
@@ -260,6 +261,11 @@ pub fun ParsePacketHeaderBounds(raw: Slice[U8], shortDcidLen: I64) -> struct(Pac
 		}
 		return .Ok(.(PacketType.OneRtt, 1 + shortDcidLen, n))
 	}
+	ParseLongHeaderBounds(raw, n, first)
+}
+
+@Cold
+fun ParseLongHeaderBounds(raw: Slice[U8], n: I64, first: U8) -> struct(PacketType, I64, I64) ! QuicError {
 	if n < 7 {
 		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated long header"))
 	}

@@ -23,34 +23,47 @@ pub fun VarintEncodedLen(v: U64) -> I64 {
 	}
 }
 
-/// Appends `v` encoded as an RFC 9000 §16 big-endian variable-length integer into `dst`.
+/// Fast internal varint encoder returning `false` only if `v > MAX_VARINT`, avoiding `Result` overhead.
 @Inline
-pub fun AppendVarint(dst: List[U8], v: U64) -> Unit ! QuicError {
+fun AppendVarintFast(dst: List[U8], v: U64) -> Bool {
 	if v <= 63u64 {
 		dst.Push(v as U8)
-		return .Ok(.())
+		return true
 	}
 	if v <= 16_383u64 {
 		dst.Push((0x40u64 | (v >> 8u64)) as U8)
 		dst.Push((v & 0xFFu64) as U8)
-		return .Ok(.())
+		return true
 	}
 	if v <= 1_073_741_823u64 {
 		dst.Push((0x80u64 | (v >> 24u64)) as U8)
 		dst.Push(((v >> 16u64) & 0xFFu64) as U8)
 		dst.Push(((v >> 8u64) & 0xFFu64) as U8)
 		dst.Push((v & 0xFFu64) as U8)
-		return .Ok(.())
+		return true
 	}
-	if v <= MAX_VARINT {
-		dst.Push((0xC0u64 | (v >> 56u64)) as U8)
-		dst.Push(((v >> 48u64) & 0xFFu64) as U8)
-		dst.Push(((v >> 40u64) & 0xFFu64) as U8)
-		dst.Push(((v >> 32u64) & 0xFFu64) as U8)
-		dst.Push(((v >> 24u64) & 0xFFu64) as U8)
-		dst.Push(((v >> 16u64) & 0xFFu64) as U8)
-		dst.Push(((v >> 8u64) & 0xFFu64) as U8)
-		dst.Push((v & 0xFFu64) as U8)
+	AppendVarintFast64(dst, v)
+}
+
+@Cold
+fun AppendVarintFast64(dst: List[U8], v: U64) -> Bool {
+	if v > MAX_VARINT {
+		return false
+	}
+	let tmp: Array[U8, 8] = [
+		(0xC0u64 | (v >> 56u64)) as U8, ((v >> 48u64) & 0xFFu64) as U8,
+		((v >> 40u64) & 0xFFu64) as U8, ((v >> 32u64) & 0xFFu64) as U8,
+		((v >> 24u64) & 0xFFu64) as U8, ((v >> 16u64) & 0xFFu64) as U8,
+		((v >> 8u64) & 0xFFu64) as U8, (v & 0xFFu64) as U8,
+	]
+	dst.AppendSlice(tmp.AsSlice())
+	true
+}
+
+/// Appends `v` encoded as an RFC 9000 §16 big-endian variable-length integer into `dst`.
+@Inline
+pub fun AppendVarint(dst: List[U8], v: U64) -> Unit ! QuicError {
+	if AppendVarintFast(dst, v) {
 		return .Ok(.())
 	}
 	.Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
@@ -62,42 +75,63 @@ pub struct VarintDecoded {
 	pub nextOffset: I64
 }
 
-/// Decodes an RFC 9000 §16 variable-length integer starting at `buf[off]`.
-/// Rejects truncated buffers strictly.
+/// Fast internal `@NoGC` varint decoder returning `nextOffset = -1` on truncated/out-of-bounds input,
+/// avoiding `Result[VarintDecoded, QuicError]` stack overhead on frame/header hot paths.
 @Inline
-pub fun DecodeVarint(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicError {
+@NoGC
+fun DecodeVarintFast(buf: Slice[U8], off: I64) -> VarintDecoded {
 	let n = buf.Len()
 	if off < 0 || off >= n {
-		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint prefix"))
+		return VarintDecoded{ value: 0u64; nextOffset: -1 }
 	}
 	let first = buf[off]
 	if first < 0x40u8 {
-		return .Ok(VarintDecoded{ value: first as U64; nextOffset: off + 1 })
+		return VarintDecoded{ value: first as U64; nextOffset: off + 1 }
 	}
-	let rem = n - off
 	if first < 0x80u8 {
-		if rem < 2 {
-			return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
+		if off + 2 > n {
+			return VarintDecoded{ value: 0u64; nextOffset: -1 }
 		}
 		let v = (((first & 0x3Fu8) as U64) << 8u64) | (buf[off + 1] as U64)
-		return .Ok(VarintDecoded{ value: v; nextOffset: off + 2 })
+		return VarintDecoded{ value: v; nextOffset: off + 2 }
 	}
+	DecodeVarintFastWide(buf, off, n, first)
+}
+
+@NoGC
+fun DecodeVarintFastWide(buf: Slice[U8], off: I64, n: I64, first: U8) -> VarintDecoded {
 	if first < 0xC0u8 {
-		if rem < 4 {
-			return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
+		if off + 4 > n {
+			return VarintDecoded{ value: 0u64; nextOffset: -1 }
 		}
 		let v = (((first & 0x3Fu8) as U64) << 24u64) | ((buf[off + 1] as U64) << 16u64) |
 			((buf[off + 2] as U64) << 8u64) | (buf[off + 3] as U64)
-		return .Ok(VarintDecoded{ value: v; nextOffset: off + 4 })
+		return VarintDecoded{ value: v; nextOffset: off + 4 }
 	}
-	if rem < 8 {
-		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
+	if off + 8 > n {
+		return VarintDecoded{ value: 0u64; nextOffset: -1 }
 	}
 	let hi = (((first & 0x3Fu8) as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
 		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64)
 	let lo = ((buf[off + 4] as U64) << 24u64) | ((buf[off + 5] as U64) << 16u64) |
 		((buf[off + 6] as U64) << 8u64) | (buf[off + 7] as U64)
-	.Ok(VarintDecoded{ value: hi | lo; nextOffset: off + 8 })
+	VarintDecoded{ value: hi | lo; nextOffset: off + 8 }
+}
+
+/// Decodes an RFC 9000 §16 variable-length integer starting at `buf[off]`.
+/// Rejects truncated buffers strictly.
+@Inline
+pub fun DecodeVarint(buf: Slice[U8], off: I64) -> VarintDecoded ! QuicError {
+	let dec = DecodeVarintFast(buf, off)
+	if dec.nextOffset >= 0 {
+		return .Ok(dec)
+	}
+	let msg = if off < 0 || off >= buf.Len() {
+		"truncated varint prefix"
+	} else {
+		"truncated varint payload"
+	}
+	.Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, msg))
 }
 
 /// Decodes an RFC 9000 §16 variable-length integer at `buf[off]`, additionally rejecting
@@ -180,22 +214,26 @@ pub fun DecodePacketNumber(largestPn: I64, truncatedPn: U64, pnLen: I64) -> U64 
 }
 
 /// Appends a big-endian 16-bit unsigned integer into `dst`.
+@Inline
 pub fun AppendBeU16(dst: List[U8], v: U16) {
 	dst.Push(((v >> 8u16) & 0xFFu16) as U8)
 	dst.Push((v & 0xFFu16) as U8)
 }
 
 /// Appends a big-endian 32-bit unsigned integer into `dst`.
+@Inline
 pub fun AppendBeU32(dst: List[U8], v: U32) {
-	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
-	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
-	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
-	dst.Push((v & 0xFFu32) as U8)
+	let tmp: Array[U8, 4] = [
+		((v >> 24u32) & 0xFFu32) as U8, ((v >> 16u32) & 0xFFu32) as U8,
+		((v >> 8u32) & 0xFFu32) as U8, (v & 0xFFu32) as U8,
+	]
+	dst.AppendSlice(tmp.AsSlice())
 }
 
 /// Reads a big-endian 32-bit unsigned integer at `buf[off..off+4]`.
+@Inline
 pub fun ReadBeU32(buf: Slice[U8], off: I64) -> U32 ! QuicError {
-	if off < 0 || off > buf.Len() - 4 {
+	if off < 0 || off + 4 > buf.Len() {
 		return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "truncated u32"))
 	}
 	let b0 = buf[off] as U32

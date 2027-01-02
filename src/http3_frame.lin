@@ -61,9 +61,20 @@ pub struct H3FrameSpan {
 @Inline
 pub fun EncodeH3DataInto(dst: List[U8], payload: Slice[U8]) -> Unit ! QuicError {
 	let plen = payload.Len()
-	dst.Reserve(1 + VarintEncodedLen(plen as U64) + plen)
-	dst.Push(0x00u8)
-	try AppendVarint(dst, plen as U64)
+	if plen <= 63 {
+		dst.Reserve(2 + plen)
+		dst.Push(0x00u8)
+		dst.Push(plen as U8)
+	} else if plen <= 16_383 {
+		dst.Reserve(3 + plen)
+		dst.Push(0x00u8)
+		dst.Push((0x40 | (plen >> 8)) as U8)
+		dst.Push((plen & 0xFF) as U8)
+	} else {
+		dst.Reserve(1 + VarintEncodedLen(plen as U64) + plen)
+		dst.Push(0x00u8)
+		try AppendVarint(dst, plen as U64)
+	}
 	if plen > 0 {
 		dst.AppendSlice(payload)
 	}
@@ -74,9 +85,20 @@ pub fun EncodeH3DataInto(dst: List[U8], payload: Slice[U8]) -> Unit ! QuicError 
 @Inline
 pub fun EncodeH3HeadersInto(dst: List[U8], encodedFields: Slice[U8]) -> Unit ! QuicError {
 	let flen = encodedFields.Len()
-	dst.Reserve(1 + VarintEncodedLen(flen as U64) + flen)
-	dst.Push(0x01u8)
-	try AppendVarint(dst, flen as U64)
+	if flen <= 63 {
+		dst.Reserve(2 + flen)
+		dst.Push(0x01u8)
+		dst.Push(flen as U8)
+	} else if flen <= 16_383 {
+		dst.Reserve(3 + flen)
+		dst.Push(0x01u8)
+		dst.Push((0x40 | (flen >> 8)) as U8)
+		dst.Push((flen & 0xFF) as U8)
+	} else {
+		dst.Reserve(1 + VarintEncodedLen(flen as U64) + flen)
+		dst.Push(0x01u8)
+		try AppendVarint(dst, flen as U64)
+	}
 	if flen > 0 {
 		dst.AppendSlice(encodedFields)
 	}
@@ -87,21 +109,42 @@ pub fun EncodeH3HeadersInto(dst: List[U8], encodedFields: Slice[U8]) -> Unit ! Q
 /// Rejects HTTP/2-reserved frame types (`0x02`, `0x06`, `0x08`, `0x09`) and oversized/truncated payloads.
 @Inline
 pub fun DecodeH3FrameSpan(raw: Slice[U8], off: I64) -> struct(H3FrameSpan, I64) ! QuicError {
-	let ftDec = try DecodeVarint(raw, off)
-	let ftype = ftDec.value
-	if ftype == 0x02u64 || ftype == 0x06u64 || ftype == 0x08u64 || ftype == 0x09u64 {
-		return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HTTP/2 reserved frame type forbidden in HTTP/3"))
+	let n = raw.Len()
+	if off < 0 || off >= n {
+		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint prefix"))
 	}
-	let lenDec = try DecodeVarint(raw, ftDec.nextOffset)
+	let b0 = raw[off]
+	var ftype: U64 = 0u64
+	var pos = off
+	if b0 < 0x40u8 {
+		ftype = b0 as U64
+		pos = off + 1
+	} else {
+		let ftDec = try DecodeVarint(raw, off)
+		ftype = ftDec.value
+		pos = ftDec.nextOffset
+	}
+	if ftype > 0x01u64 {
+		if ftype == 0x02u64 || ftype == 0x06u64 || ftype == 0x08u64 || ftype == 0x09u64 {
+			return .Err(QuicError.New(.Http3Error, H3_FRAME_UNEXPECTED, "HTTP/2 reserved frame type forbidden in HTTP/3"))
+		}
+	}
+	let lenDec = DecodeVarintFast(raw, pos)
+	if lenDec.nextOffset < 0 {
+		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "truncated varint payload"))
+	}
 	let start = lenDec.nextOffset
-	if lenDec.value > H3_MAX_FRAME_PAYLOAD_BYTES || lenDec.value > (raw.Len() - start) as U64 {
+	if lenDec.value > H3_MAX_FRAME_PAYLOAD_BYTES || lenDec.value > (n - start) as U64 {
 		return .Err(QuicError.New(.Http3Error, H3_FRAME_ERROR, "truncated or oversized HTTP/3 frame payload"))
 	}
-	if (ftype == H3_FRAME_HEADERS || ftype == H3_FRAME_PUSH_PROMISE) && lenDec.value > H3_MAX_HEADERS_FRAME_BYTES {
-		return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS frame exceeds safety limit"))
-	}
-	if ftype == H3_FRAME_SETTINGS && lenDec.value > H3_MAX_SETTINGS_FRAME_BYTES {
-		return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/3 SETTINGS frame exceeds safety limit"))
+	if ftype != H3_FRAME_DATA {
+		if (ftype == H3_FRAME_HEADERS || ftype == H3_FRAME_PUSH_PROMISE) &&
+				lenDec.value > H3_MAX_HEADERS_FRAME_BYTES {
+			return .Err(QuicError.New(.Http3Error, H3_EXCESSIVE_LOAD, "HTTP/3 HEADERS frame exceeds safety limit"))
+		}
+		if ftype == H3_FRAME_SETTINGS && lenDec.value > H3_MAX_SETTINGS_FRAME_BYTES {
+			return .Err(QuicError.New(.Http3Error, H3_SETTINGS_ERROR, "HTTP/3 SETTINGS frame exceeds safety limit"))
+		}
 	}
 	let plen = lenDec.value as I64
 	.Ok(.(H3FrameSpan{ frameType: ftype; payloadStart: start; payloadLen: plen }, start + plen))
@@ -201,6 +244,11 @@ pub fun DecodeH3Frame(raw: Slice[U8], off: I64) -> struct(H3Frame, I64) ! QuicEr
 		}
 		return .Ok(.(H3Frame.Headers(h), nextOff))
 	}
+	DecodeH3ControlFrame(ftype, pslice, nextOff)
+}
+
+@Cold
+fun DecodeH3ControlFrame(ftype: U64, pslice: Slice[U8], nextOff: I64) -> struct(H3Frame, I64) ! QuicError {
 	if ftype == H3_FRAME_CANCEL_PUSH {
 		let idDec = try DecodeVarint(pslice, 0)
 		if idDec.nextOffset != pslice.Len() {

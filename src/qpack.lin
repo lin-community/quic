@@ -8,6 +8,11 @@ pub fun AppendPrefixInt(dst: List[U8], firstMask: U8, prefixBits: I64, val: I64)
 		dst.Push(firstMask | (val as U8))
 		return
 	}
+	AppendPrefixIntSlow(dst, firstMask, maxPrefix, val)
+}
+
+@Cold
+fun AppendPrefixIntSlow(dst: List[U8], firstMask: U8, maxPrefix: I64, val: I64) {
 	dst.Push(firstMask | (maxPrefix as U8))
 	var rem = val - maxPrefix
 	for rem >= 128 {
@@ -24,11 +29,18 @@ pub fun DecodePrefixInt(buf: Slice[U8], off: I64, prefixBits: I64) -> struct(I64
 		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated QPACK prefix integer"))
 	}
 	let maxPrefix = (1 << prefixBits) - 1
-	var val = (buf[off] as I64) & maxPrefix
-	var pos = off + 1
+	let val = (buf[off] as I64) & maxPrefix
+	let pos = off + 1
 	if val < maxPrefix {
 		return .Ok(.(val, pos))
 	}
+	DecodePrefixIntSlow(buf, pos, maxPrefix)
+}
+
+@Cold
+fun DecodePrefixIntSlow(buf: Slice[U8], startPos: I64, maxPrefix: I64) -> struct(I64, I64) ! QuicError {
+	var val = maxPrefix
+	var pos = startPos
 	var shift: I64 = 0
 	for true {
 		if pos >= buf.Len() || shift > 56 {
@@ -53,6 +65,19 @@ pub fun DecodePrefixInt(buf: Slice[U8], off: I64, prefixBits: I64) -> struct(I64
 	.Ok(.(val, pos))
 }
 
+@Cold
+fun RewriteQpackLongPrefix(dst: List[U8], encRic: I64, signMask: U8, deltaBase: I64) {
+	let prefix = List[U8].WithCapacity(8)
+	AppendPrefixInt(prefix, 0x00u8, 8, encRic)
+	AppendPrefixInt(prefix, signMask, 7, deltaBase)
+	let bodyLen = dst.Len() - 2
+	let bodyCopy = List[U8].WithCapacity(bodyLen)
+	bodyCopy.AppendSlice(dst.AsSlice()[2..dst.Len()])
+	dst.Clear()
+	dst.AppendSlice(prefix.AsSlice())
+	dst.AppendSlice(bodyCopy.AsSlice())
+}
+
 /// Encodes a list of HTTP/3 headers into a QPACK field section directly into reusable `dst`
 /// (`dst` is cleared first), avoiding temporary body buffer allocations on the common path.
 pub fun QpackEncodeHeadersInto(
@@ -61,53 +86,56 @@ pub fun QpackEncodeHeadersInto(
 	dst: List[U8],
 ) -> Unit ! QuicError {
 	dst.Clear()
-	dst.Reserve(headers.Len() * 20 + 8)
+	let nHdrs = headers.Len()
+	dst.Reserve(nHdrs * 20 + 8)
 	// Reserve 2 bytes for the common 2-byte Field Section Prefix (RIC=0 or 1-byte RIC + 1-byte DeltaBase).
 	dst.Push(0x00u8)
 	dst.Push(0x00u8)
 	var maxAbsUsed: I64 = -1
 	let base = dynTable.insertCount
+	let hasDyn = dynTable.Len() > 0
 
 	var i: I64 = 0
-	for i < headers.Len() {
+	for i < nHdrs {
 		let h = headers[i]
 		let st = FindQpackStatic(h.name, h.value)
 		if st.0 >= 0 {
 			// Indexed Field Line, Static (1 1 T=1 + 6-bit index)
 			AppendPrefixInt(dst, 0xC0u8, 6, st.0)
+			i += 1
+			continue
+		}
+		let dynAbs = if hasDyn {
+			dynTable.FindExact(h.name, h.value)
 		} else {
-			let dynAbs = if base > 0 {
-				dynTable.FindExact(h.name, h.value)
-			} else {
-				-1
+			-1
+		}
+		if dynAbs >= 0 && dynAbs < base {
+			// Indexed Field Line, Dynamic (1 0 T=0 + 6-bit relative index)
+			let relIdx = base - dynAbs - 1
+			AppendPrefixInt(dst, 0x80u8, 6, relIdx)
+			if dynAbs > maxAbsUsed {
+				maxAbsUsed = dynAbs
 			}
-			if dynAbs >= 0 && dynAbs < base {
-				// Indexed Field Line, Dynamic (1 0 T=0 + 6-bit relative index)
-				let relIdx = base - dynAbs - 1
-				AppendPrefixInt(dst, 0x80u8, 6, relIdx)
-				if dynAbs > maxAbsUsed {
-					maxAbsUsed = dynAbs
-				}
-			} else if st.1 >= 0 {
-				// Literal Field Line With Name Reference, Static (0 1 N=0 T=1 + 4-bit index)
-				AppendPrefixInt(dst, 0x50u8, 4, st.1)
-				let vb = h.value.Bytes()
-				AppendPrefixInt(dst, 0x00u8, 7, vb.Len())
-				if vb.Len() > 0 {
-					dst.AppendSlice(vb)
-				}
-			} else {
-				// Literal Field Line With Literal Name (0 0 1 N=0 H=0 + 3-bit name len)
-				let nb = h.name.Bytes()
-				let vb = h.value.Bytes()
-				AppendPrefixInt(dst, 0x20u8, 3, nb.Len())
-				if nb.Len() > 0 {
-					dst.AppendSlice(nb)
-				}
-				AppendPrefixInt(dst, 0x00u8, 7, vb.Len())
-				if vb.Len() > 0 {
-					dst.AppendSlice(vb)
-				}
+		} else if st.1 >= 0 {
+			// Literal Field Line With Name Reference, Static (0 1 N=0 T=1 + 4-bit index)
+			AppendPrefixInt(dst, 0x50u8, 4, st.1)
+			let vb = h.value.Bytes()
+			AppendPrefixInt(dst, 0x00u8, 7, vb.Len())
+			if vb.Len() > 0 {
+				dst.AppendSlice(vb)
+			}
+		} else {
+			// Literal Field Line With Literal Name (0 0 1 N=0 H=0 + 3-bit name len)
+			let nb = h.name.Bytes()
+			let vb = h.value.Bytes()
+			AppendPrefixInt(dst, 0x20u8, 3, nb.Len())
+			if nb.Len() > 0 {
+				dst.AppendSlice(nb)
+			}
+			AppendPrefixInt(dst, 0x00u8, 7, vb.Len())
+			if vb.Len() > 0 {
+				dst.AppendSlice(vb)
 			}
 		}
 		i += 1
@@ -139,15 +167,7 @@ pub fun QpackEncodeHeadersInto(
 		dst[1] = signMask | (deltaBase as U8)
 		return .Ok(.())
 	}
-	let prefix = List[U8].WithCapacity(8)
-	AppendPrefixInt(prefix, 0x00u8, 8, encRic)
-	AppendPrefixInt(prefix, signMask, 7, deltaBase)
-	let bodyLen = dst.Len() - 2
-	let bodyCopy = List[U8].WithCapacity(bodyLen)
-	bodyCopy.AppendSlice(dst.AsSlice()[2..dst.Len()])
-	dst.Clear()
-	dst.AppendSlice(prefix.AsSlice())
-	dst.AppendSlice(bodyCopy.AsSlice())
+	RewriteQpackLongPrefix(dst, encRic, signMask, deltaBase)
 	.Ok(.())
 }
 
@@ -157,6 +177,30 @@ pub fun QpackEncodeHeaders(headers: List[QpackHeader], dynTable: QpackDynamicTab
 	let out = List[U8].WithCapacity(headers.Len() * 20 + 8)
 	try QpackEncodeHeadersInto(headers, dynTable, out)
 	.Ok(out)
+}
+
+fun DecodeQpackReqInsertCount(encRic: I64, dynTable: QpackDynamicTable) -> I64 ! QuicError {
+	if dynTable.capacity < 32 {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "dynamic table disabled but RIC > 0"))
+	}
+	let maxEntries = dynTable.capacity / 32
+	let fullRange = 2 * maxEntries
+	if encRic > fullRange {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK encoded RIC exceeds 2*MaxEntries"))
+	}
+	let maxValue = dynTable.insertCount + maxEntries
+	let maxWrapped = maxValue / fullRange * fullRange
+	var reqInsertCount = maxWrapped + encRic - 1
+	if reqInsertCount > maxValue {
+		if reqInsertCount <= fullRange {
+			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK RIC wrap"))
+		}
+		reqInsertCount -= fullRange
+	}
+	if reqInsertCount == 0 || reqInsertCount > dynTable.insertCount {
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK RIC exceeds known inserts"))
+	}
+	.Ok(reqInsertCount)
 }
 
 /// Decodes a QPACK field section (RFC 9204 §4.5) into reusable `dst` (`dst` is cleared first).
@@ -180,7 +224,7 @@ pub fun QpackDecodeHeadersInto(
 		encRic = b0
 		off = 1
 	} else {
-		let ricDec = try DecodePrefixInt(raw, 0, 8)
+		let ricDec = try DecodePrefixIntSlow(raw, 1, 255)
 		encRic = ricDec.0
 		off = ricDec.1
 	}
@@ -193,33 +237,15 @@ pub fun QpackDecodeHeadersInto(
 	if deltaBase < 127 {
 		off += 1
 	} else {
-		let dbDec = try DecodePrefixInt(raw, off, 7)
+		let dbDec = try DecodePrefixIntSlow(raw, off + 1, 127)
 		deltaBase = dbDec.0
 		off = dbDec.1
 	}
 
-	var reqInsertCount: I64 = 0
-	if encRic > 0 {
-		if dynTable.capacity < 32 {
-			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "dynamic table disabled but RIC > 0"))
-		}
-		let maxEntries = dynTable.capacity / 32
-		let fullRange = 2 * maxEntries
-		if encRic > fullRange {
-			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK encoded RIC exceeds 2*MaxEntries"))
-		}
-		let maxValue = dynTable.insertCount + maxEntries
-		let maxWrapped = maxValue / fullRange * fullRange
-		reqInsertCount = maxWrapped + encRic - 1
-		if reqInsertCount > maxValue {
-			if reqInsertCount <= fullRange {
-				return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK RIC wrap"))
-			}
-			reqInsertCount -= fullRange
-		}
-		if reqInsertCount == 0 || reqInsertCount > dynTable.insertCount {
-			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK RIC exceeds known inserts"))
-		}
+	let reqInsertCount = if encRic > 0 {
+		try DecodeQpackReqInsertCount(encRic, dynTable)
+	} else {
+		0
 	}
 	let base = if !signBit {
 		reqInsertCount + deltaBase
@@ -236,7 +262,6 @@ pub fun QpackDecodeHeadersInto(
 			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK header count limit exceeded"))
 		}
 		let b = raw[off]
-		var nextHdr = QpackHeader{ name: ""; value: "" }
 		if (b & 0x80u8) != 0u8 {
 			// Indexed Field Line
 			let isStatic = (b & 0x40u8) != 0u8
@@ -244,29 +269,39 @@ pub fun QpackDecodeHeadersInto(
 			if idx < 63 {
 				off += 1
 			} else {
-				let idxDec = try DecodePrefixInt(raw, off, 6)
+				let idxDec = try DecodePrefixIntSlow(raw, off + 1, 63)
 				idx = idxDec.0
 				off = idxDec.1
 			}
-			if isStatic {
+			let nextHdr = if isStatic {
 				if idx < 0 || idx >= QPACK_STATIC_TABLE_LEN {
 					return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK static index"))
 				}
-				nextHdr = QpackHeader{ name: QPACK_STATIC_NAMES[idx]; value: QPACK_STATIC_VALUES[idx] }
+				QpackHeader{ name: QPACK_STATIC_NAMES[idx]; value: QPACK_STATIC_VALUES[idx] }
 			} else {
-				match dynTable.GetRelative(base, idx) {
-					.Some(h) => nextHdr = h
-					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic index"))
+				let absIdx = base - idx - 1
+				let pos = absIdx - dynTable.droppedCount
+				if idx < 0 || absIdx < dynTable.droppedCount ||
+						absIdx >= dynTable.insertCount || pos < 0 || pos >= dynTable.entries.Len() {
+					return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic index"))
 				}
+				dynTable.entries[pos]
 			}
-		} else if (b & 0x40u8) != 0u8 {
+			decodedBytes += nextHdr.name.Len() + nextHdr.value.Len() + 32
+			if decodedBytes > QPACK_MAX_SECTION_BYTES {
+				return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK decoded field section exceeds budget"))
+			}
+			dst.Push(nextHdr)
+			continue
+		}
+		if (b & 0x40u8) != 0u8 {
 			// Literal Field Line With Name Reference
 			let isStatic = (b & 0x10u8) != 0u8
 			var idx = (b & 0x0Fu8) as I64
 			if idx < 15 {
 				off += 1
 			} else {
-				let idxDec = try DecodePrefixInt(raw, off, 4)
+				let idxDec = try DecodePrefixIntSlow(raw, off + 1, 15)
 				idx = idxDec.0
 				off = idxDec.1
 			}
@@ -281,24 +316,43 @@ pub fun QpackDecodeHeadersInto(
 					.None => return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "invalid QPACK dynamic name ref"))
 				}
 			}
-			let valRes = try DecodeQpackString(raw, off, 7)
-			off = valRes.1
-			nextHdr = QpackHeader{ name: name; value: valRes.0 }
-		} else if (b & 0x20u8) != 0u8 {
+			let val = if off < rawLen && raw[off] < 0x7Fu8 {
+				let slen = raw[off] as I64
+				let start = off + 1
+				if slen > rawLen - start {
+					return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK string length out of bounds"))
+				}
+				off = start + slen
+				if slen == 0 {
+					""
+				} else {
+					String.FromBytes(raw[start..start + slen])
+				}
+			} else {
+				let valRes = try DecodeQpackString(raw, off, 7)
+				off = valRes.1
+				valRes.0
+			}
+			decodedBytes += name.Len() + val.Len() + 32
+			if decodedBytes > QPACK_MAX_SECTION_BYTES {
+				return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK decoded field section exceeds budget"))
+			}
+			dst.Push(QpackHeader{ name: name; value: val })
+			continue
+		}
+		if (b & 0x20u8) != 0u8 {
 			// Literal Field Line With Literal Name
 			let nameRes = try DecodeQpackString(raw, off, 3)
-			off = nameRes.1
-			let valRes = try DecodeQpackString(raw, off, 7)
+			let valRes = try DecodeQpackString(raw, nameRes.1, 7)
 			off = valRes.1
-			nextHdr = QpackHeader{ name: nameRes.0; value: valRes.0 }
-		} else {
-			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "unsupported QPACK field line pattern"))
+			decodedBytes += nameRes.0.Len() + valRes.0.Len() + 32
+			if decodedBytes > QPACK_MAX_SECTION_BYTES {
+				return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK decoded field section exceeds budget"))
+			}
+			dst.Push(QpackHeader{ name: nameRes.0; value: valRes.0 })
+			continue
 		}
-		decodedBytes += nextHdr.name.Len() + nextHdr.value.Len() + 32
-		if decodedBytes > QPACK_MAX_SECTION_BYTES {
-			return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "QPACK decoded field section exceeds budget"))
-		}
-		dst.Push(nextHdr)
+		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "unsupported QPACK field line pattern"))
 	}
 	.Ok(.())
 }
@@ -310,7 +364,7 @@ pub fun QpackDecodeHeaders(raw: Slice[U8], dynTable: QpackDynamicTable) -> List[
 	.Ok(headers)
 }
 
-@Inline
+@Cold
 fun DecodeQpackString(raw: Slice[U8], off: I64, prefixBits: I64) -> struct(String, I64) ! QuicError {
 	if off >= raw.Len() {
 		return .Err(QuicError.New(.QpackError, H3_QPACK_DECOMPRESSION_FAILED, "truncated QPACK string"))
@@ -325,7 +379,7 @@ fun DecodeQpackString(raw: Slice[U8], off: I64, prefixBits: I64) -> struct(Strin
 	var slen = masked
 	var start = off + 1
 	if masked == maxPrefix {
-		let lenDec = try DecodePrefixInt(raw, off, prefixBits)
+		let lenDec = try DecodePrefixIntSlow(raw, off + 1, maxPrefix)
 		slen = lenDec.0
 		start = lenDec.1
 	}

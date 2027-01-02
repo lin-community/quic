@@ -70,6 +70,7 @@ pub struct QuicError {
 }
 
 def QuicError {
+	@Cold
 	pub fun New(kind: QuicErrorKind, wireCode: U64, message: String) -> QuicError {
 		QuicError{ kind: kind; wireCode: wireCode; message: message }
 	}

@@ -55,6 +55,29 @@ pub struct QuicFrameSpan {
 /// Encodes a single `QuicFrame` into `dst`.
 pub fun EncodeFrame(dst: List[U8], frame: QuicFrame) -> Unit ! QuicError {
 	match frame {
+		.Stream(streamId, offset, fin, data) => {
+			return EncodeStreamFrameSlice(dst, streamId, offset, fin, data.AsSlice())
+		}
+		.Ack(largestAcked, ackDelay, ranges) => {
+			let nRanges = ranges.Len()
+			if nRanges == 0 {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ACK requires at least 1 range"))
+			}
+			let first = ranges[0]
+			if first.largest != largestAcked || first.smallest > first.largest {
+				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid first ACK range"))
+			}
+			dst.Push(0x02u8)
+			if !AppendVarintFast(dst, largestAcked) || !AppendVarintFast(dst, ackDelay) ||
+					!AppendVarintFast(dst, (nRanges - 1) as U64) ||
+					!AppendVarintFast(dst, first.largest - first.smallest) {
+				return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+			}
+			if nRanges > 1 {
+				try EncodeExtraAckRanges(dst, ranges, first.smallest)
+			}
+		}
+		.Ping => dst.Push(0x01u8)
 		.Padding(count) => {
 			var i: I64 = 0
 			for i < count {
@@ -62,35 +85,33 @@ pub fun EncodeFrame(dst: List[U8], frame: QuicFrame) -> Unit ! QuicError {
 				i += 1
 			}
 		}
-		.Ping => dst.Push(0x01u8)
-		.Ack(largestAcked, ackDelay, ranges) => {
-			if ranges.Len() == 0 {
-				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "ACK requires at least 1 range"))
-			}
-			dst.Push(0x02u8)
-			try AppendVarint(dst, largestAcked)
-			try AppendVarint(dst, ackDelay)
-			try AppendVarint(dst, (ranges.Len() - 1) as U64)
-			let first = ranges[0]
-			if first.largest != largestAcked || first.smallest > first.largest {
-				return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "invalid first ACK range"))
-			}
-			try AppendVarint(dst, first.largest - first.smallest)
-			var prevSmallest = first.smallest
-			var i: I64 = 1
-			for i < ranges.Len() {
-				let r = ranges[i]
-				if r.largest > MAX_VARINT || r.smallest > r.largest || prevSmallest < 2u64 ||
-						r.largest > prevSmallest - 2u64 {
-					return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "unsorted or overlapping ACK ranges"))
-				}
-				let gap = prevSmallest - r.largest - 2u64
-				try AppendVarint(dst, gap)
-				try AppendVarint(dst, r.largest - r.smallest)
-				prevSmallest = r.smallest
-				i += 1
-			}
+		_ => return EncodeControlFrame(dst, frame)
+	}
+	.Ok(.())
+}
+
+@Cold
+fun EncodeExtraAckRanges(dst: List[U8], ranges: List[AckRange], firstSmallest: U64) -> Unit ! QuicError {
+	var prevSmallest = firstSmallest
+	var i: I64 = 1
+	for i < ranges.Len() {
+		let r = ranges[i]
+		if r.largest > MAX_VARINT || r.smallest > r.largest || prevSmallest < 2u64 ||
+				r.largest > prevSmallest - 2u64 {
+			return .Err(QuicError.New(.FrameEncoding, ERR_FRAME_ENCODING_ERROR, "unsorted or overlapping ACK ranges"))
 		}
+		let gap = prevSmallest - r.largest - 2u64
+		try AppendVarint(dst, gap)
+		try AppendVarint(dst, r.largest - r.smallest)
+		prevSmallest = r.smallest
+		i += 1
+	}
+	.Ok(.())
+}
+
+@Cold
+fun EncodeControlFrame(dst: List[U8], frame: QuicFrame) -> Unit ! QuicError {
+	match frame {
 		.ResetStream(streamId, appErr, finalSize) => {
 			dst.Push(0x04u8)
 			try AppendVarint(dst, streamId)
@@ -118,9 +139,6 @@ pub fun EncodeFrame(dst: List[U8], frame: QuicFrame) -> Unit ! QuicError {
 			dst.Push(0x07u8)
 			try AppendVarint(dst, tok.Len() as U64)
 			dst.AppendSlice(tok.AsSlice())
-		}
-		.Stream(streamId, offset, fin, data) => {
-			try EncodeStreamFrameSlice(dst, streamId, offset, fin, data.AsSlice())
 		}
 		.MaxData(maxData) => {
 			dst.Push(0x10u8)
@@ -178,6 +196,7 @@ pub fun EncodeFrame(dst: List[U8], frame: QuicFrame) -> Unit ! QuicError {
 			dst.AppendSlice(rb)
 		}
 		.HandshakeDone => dst.Push(0x1Eu8)
+		_ => {}
 	}
 	.Ok(.())
 }
@@ -204,11 +223,17 @@ pub fun EncodeStreamFrameSlice(
 	}
 	dst.Reserve(1 + 24 + data.Len())
 	dst.Push(ftype)
-	try AppendVarint(dst, streamId)
-	if offset > 0u64 {
-		try AppendVarint(dst, offset)
+	if !AppendVarintFast(dst, streamId) {
+		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
 	}
-	try AppendVarint(dst, data.Len() as U64)
+	if offset > 0u64 {
+		if !AppendVarintFast(dst, offset) {
+			return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+		}
+	}
+	if !AppendVarintFast(dst, data.Len() as U64) {
+		return .Err(QuicError.New(.InvalidVarint, ERR_FRAME_ENCODING_ERROR, "varint exceeds 2^62 - 1"))
+	}
 	if data.Len() > 0 {
 		dst.AppendSlice(data)
 	}

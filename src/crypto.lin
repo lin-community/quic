@@ -61,6 +61,15 @@ def QuicCipherSuite {
 	}
 }
 
+/// Internal boxed cipher & header-protection state so `QuicPacketKeys` stays small (48 bytes)
+/// and passing `QuicPacketKeys` by value never copies round-key tables or GHASH subkeys.
+struct QuicCipherState {
+	ivArr: Array[U8, 12]
+	aesGcm: ?crypto.AesGcm
+	chacha: ?crypto.ChaCha20Poly1305
+	hpAes: ?crypto.AesCipher
+}
+
 /// Derived QUIC packet protection keys for one direction and encryption level.
 pub struct QuicPacketKeys {
 	pub suite: QuicCipherSuite
@@ -68,11 +77,7 @@ pub struct QuicPacketKeys {
 	pub key: List[U8]
 	pub iv: List[U8]
 	pub hp: List[U8]
-	ivArr: Array[U8, 12] = Array.Zero()
-	aesGcm: ?crypto.AesGcm
-	chacha: ?crypto.ChaCha20Poly1305
-	hpRoundKeys: Array[U8, 240]
-	hpNr: I64
+	state: ^QuicCipherState
 }
 
 /// Derives `quic key`, `quic iv`, and `quic hp` from `secret` using RFC 9001 §5.1 `HKDF-Expand-Label`.
@@ -107,8 +112,7 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 	}
 	var aesOpt: ?crypto.AesGcm = .None
 	var ccOpt: ?crypto.ChaCha20Poly1305 = .None
-	var hpRk: Array[U8, 240] = Array.Zero()
-	var hpNr: I64 = 0
+	var hpAesOpt: ?crypto.AesCipher = .None
 	match suite {
 		.Aes128GcmSha256 => {
 			let g = match crypto.AesGcm.New128(key.AsSlice()) {
@@ -121,10 +125,20 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
 				}
 			}
+			let hpc = match crypto.AesCipher.New128(hp.AsSlice()) {
+				.Ok(c) => c
+				.Err(e) => {
+					var gm = g
+					gm.Zeroize()
+					crypto.Zeroize(key.AsSlice())
+					crypto.Zeroize(iv.AsSlice())
+					crypto.Zeroize(ivArr.AsSlice())
+					crypto.Zeroize(hp.AsSlice())
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+			}
 			aesOpt = .Some(g)
-			let sched = ExpandAesKeyHp(hp.AsSlice())
-			hpRk = sched.0
-			hpNr = sched.1
+			hpAesOpt = .Some(hpc)
 		}
 		.Aes256GcmSha384 => {
 			let g = match crypto.AesGcm.New256(key.AsSlice()) {
@@ -137,10 +151,20 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
 				}
 			}
+			let hpc = match crypto.AesCipher.New256(hp.AsSlice()) {
+				.Ok(c) => c
+				.Err(e) => {
+					var gm = g
+					gm.Zeroize()
+					crypto.Zeroize(key.AsSlice())
+					crypto.Zeroize(iv.AsSlice())
+					crypto.Zeroize(ivArr.AsSlice())
+					crypto.Zeroize(hp.AsSlice())
+					return .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
+				}
+			}
 			aesOpt = .Some(g)
-			let sched = ExpandAesKeyHp(hp.AsSlice())
-			hpRk = sched.0
-			hpNr = sched.1
+			hpAesOpt = .Some(hpc)
 		}
 		.ChaCha20Poly1305Sha256 => {
 			let c = match crypto.ChaCha20Poly1305.New(key.AsSlice()) {
@@ -156,17 +180,19 @@ pub fun DerivePacketKeys(suite: QuicCipherSuite, secret: List[U8]) -> QuicPacket
 			ccOpt = .Some(c)
 		}
 	}
+	let st = box QuicCipherState{
+		ivArr: ivArr
+		aesGcm: aesOpt
+		chacha: ccOpt
+		hpAes: hpAesOpt
+	}
 	.Ok(QuicPacketKeys{
 		suite: suite
 		secret: secret
 		key: key
 		iv: iv
 		hp: hp
-		ivArr: ivArr
-		aesGcm: aesOpt
-		chacha: ccOpt
-		hpRoundKeys: hpRk
-		hpNr: hpNr
+		state: st
 	})
 }
 
@@ -211,21 +237,22 @@ def QuicPacketKeys {
 		crypto.Zeroize(self.secret.AsSlice())
 		crypto.Zeroize(self.key.AsSlice())
 		crypto.Zeroize(self.iv.AsSlice())
-		crypto.Zeroize(self.ivArr.AsSlice())
 		crypto.Zeroize(self.hp.AsSlice())
-		crypto.Zeroize(self.hpRoundKeys.AsSlice())
-		self.hpNr = 0
-		if let .Some(g) = self.aesGcm {
+		crypto.Zeroize((*self.state).ivArr.AsSlice())
+		if let .Some(g) = (*self.state).aesGcm {
 			var gm = g
 			gm.Zeroize()
-			self.aesGcm = .Some(gm)
-			self.aesGcm = .None
+			(*self.state).aesGcm = .None
 		}
-		if let .Some(c) = self.chacha {
+		if let .Some(c) = (*self.state).chacha {
 			var cm = c
 			cm.Zeroize()
-			self.chacha = .Some(cm)
-			self.chacha = .None
+			(*self.state).chacha = .None
+		}
+		if let .Some(h) = (*self.state).hpAes {
+			var hm = h
+			hm.Zeroize()
+			(*self.state).hpAes = .None
 		}
 	}
 
@@ -244,7 +271,7 @@ def QuicPacketKeys {
 	@Inline
 	@NoGC
 	pub fun ComputeNonce(self, pn: U64) -> Array[U8, 12] {
-		let iv = self.ivArr
+		let iv = (*self.state).ivArr
 		[
 			iv[0],
 			iv[1],
@@ -269,7 +296,18 @@ def QuicPacketKeys {
 		}
 		match self.suite {
 			.ChaCha20Poly1305Sha256 => .Ok(ComputeChaCha20HpMask(self.hp.AsSlice(), sample))
-			_ => .Ok(EncryptAesBlockHpMask(self.hpRoundKeys.AsSlice(), self.hpNr, sample))
+			_ => match (*self.state).hpAes {
+				.Some(c) => {
+					let blk: Array[U8, 16] = [
+						sample[0], sample[1], sample[2], sample[3], sample[4], sample[5], sample[6],
+						sample[7], sample[8], sample[9], sample[10], sample[11], sample[12],
+						sample[13], sample[14], sample[15],
+					]
+					let out = c.EncryptBlock(blk)
+					.Ok([out[0], out[1], out[2], out[3], out[4]])
+				}
+				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing aes header protection cipher"))
+			}
 		}
 	}
 
@@ -277,14 +315,14 @@ def QuicPacketKeys {
 	pub fun SealInto(self, dst: List[U8], pn: U64, plaintext: Slice[U8], aad: Slice[U8]) -> Unit ! QuicError {
 		let nonce = self.ComputeNonce(pn)
 		match self.suite {
-			.ChaCha20Poly1305Sha256 => match self.chacha {
+			.ChaCha20Poly1305Sha256 => match (*self.state).chacha {
 				.Some(c) => match c.SealInto(dst, nonce.AsSlice(), plaintext, aad) {
 					.Ok(_) => .Ok(.())
 					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
 				}
 				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing chacha20 cipher"))
 			}
-			_ => match self.aesGcm {
+			_ => match (*self.state).aesGcm {
 				.Some(g) => match g.SealInto(dst, nonce.AsSlice(), plaintext, aad) {
 					.Ok(_) => .Ok(.())
 					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
@@ -298,14 +336,14 @@ def QuicPacketKeys {
 	pub fun OpenInto(self, dst: List[U8], pn: U64, ciphertextWithTag: Slice[U8], aad: Slice[U8]) -> Unit ! QuicError {
 		let nonce = self.ComputeNonce(pn)
 		match self.suite {
-			.ChaCha20Poly1305Sha256 => match self.chacha {
+			.ChaCha20Poly1305Sha256 => match (*self.state).chacha {
 				.Some(c) => match c.OpenInto(dst, nonce.AsSlice(), ciphertextWithTag, aad) {
 					.Ok(_) => .Ok(.())
 					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))
 				}
 				.None => .Err(QuicError.New(.CryptoFailed, ERR_INTERNAL_ERROR, "missing chacha20 cipher"))
 			}
-			_ => match self.aesGcm {
+			_ => match (*self.state).aesGcm {
 				.Some(g) => match g.OpenInto(dst, nonce.AsSlice(), ciphertextWithTag, aad) {
 					.Ok(_) => .Ok(.())
 					.Err(e) => .Err(QuicError.New(.CryptoFailed, ERR_CRYPTO_ERROR_BASE, e.message))

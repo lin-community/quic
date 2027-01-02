@@ -17,39 +17,74 @@ pub fun FindQpackStatic(name: String, value: String) -> struct(I64, I64) {
 		if nlen == 7 {
 			let b1 = name.ByteAt(1)
 			if b1 == 0x6Du8 && name == ":method" {
-				var i: I64 = 15
-				for i <= 21 {
-					if QPACK_STATIC_VALUES[i] == value {
-						return .(i, i)
+				let vlen = value.Len()
+				if vlen == 3 {
+					if value == "GET" {
+						return .(17, 17)
 					}
-					i += 1
+					if value == "PUT" {
+						return .(21, 21)
+					}
+				} else if vlen == 4 {
+					if value == "POST" {
+						return .(20, 20)
+					}
+					if value == "HEAD" {
+						return .(18, 18)
+					}
+				} else if vlen == 6 && value == "DELETE" {
+					return .(16, 16)
+				} else if vlen == 7 {
+					if value == "OPTIONS" {
+						return .(19, 19)
+					}
+					if value == "CONNECT" {
+						return .(15, 15)
+					}
 				}
 				return .(-1, 15)
 			}
 			if b1 == 0x73u8 {
 				if name == ":scheme" {
-					if value == "http" {
-						return .(22, 22)
-					}
 					if value == "https" {
 						return .(23, 23)
+					}
+					if value == "http" {
+						return .(22, 22)
 					}
 					return .(-1, 22)
 				}
 				if name == ":status" {
-					var i: I64 = 24
-					for i <= 28 {
-						if QPACK_STATIC_VALUES[i] == value {
-							return .(i, i)
+					if value.Len() == 3 {
+						if value == "200" {
+							return .(25, 25)
 						}
-						i += 1
-					}
-					i = 63
-					for i <= 71 {
-						if QPACK_STATIC_VALUES[i] == value {
-							return .(i, i)
+						if value == "404" {
+							return .(27, 27)
 						}
-						i += 1
+						if value == "304" {
+							return .(26, 26)
+						}
+						if value == "204" {
+							return .(64, 64)
+						}
+						if value == "500" {
+							return .(71, 71)
+						}
+						var i: I64 = 24
+						for i <= 28 {
+							if QPACK_STATIC_VALUES[i] == value {
+								return .(i, i)
+							}
+							i += 1
+						}
+						i = 63
+						for i <= 71 {
+							if QPACK_STATIC_VALUES[i] == value {
+								return .(i, i)
+							}
+							i += 1
+						}
 					}
 					return .(-1, 24)
 				}

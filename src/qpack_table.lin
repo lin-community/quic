@@ -346,6 +346,7 @@ def QpackDynamicTable {
 	}
 
 	/// Searches the active dynamic table for an exact `(name, value)` match, returning its absolute index or `-1`.
+	@Inline
 	pub fun FindExact(self, name: String, value: String) -> I64 {
 		let nlen = name.Len()
 		let vlen = value.Len()
@@ -360,6 +361,7 @@ def QpackDynamicTable {
 		-1
 	}
 
+	@Inline
 	pub fun Len(self) -> I64 {
 		self.entries.Len()
 	}
